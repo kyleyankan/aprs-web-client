@@ -1203,3 +1203,25 @@ async def test_app_files_are_revalidated(env: tuple[httpx.AsyncClient, TncStub, 
         assert r.status_code == 200 and r.headers["cache-control"] == "no-cache"
         again = await client.get(path, headers={"If-None-Match": r.headers["etag"]})
         assert again.status_code == 304 and again.headers["cache-control"] == "no-cache"
+
+
+async def test_stats_lists_misconfigured_stations(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation],
+) -> None:
+    client, stub, _ = env
+    await stub.send("NOCALL", "_11241804c000s255g255t3276r000p000P000h22b10140wDVP")
+    await stub.send("NOCALL", ">EOC on Standby")
+    await stub.send("W1AW", "=4903.50N/07201.75W_090/005g010t072r000p000P000h50b10150")
+    await stub.send("W2NUL", "!0000.00N/00000.00W>No fix")
+
+    async def counted() -> bool:
+        return bool((await client.get("/api/stats?hours=1")).json()["packets"]["rx"] >= 4)
+
+    await eventually(counted)
+    mis = {m["call"]: m for m in (await client.get("/api/stats?hours=1")).json()["misconfigured"]}
+    assert set(mis) == {"NOCALL", "W2NUL"}  # W1AW's weather is plausible
+    nocall = mis["NOCALL"]
+    assert nocall["packets"] == 2 and nocall["example"] == ">EOC on Standby"
+    kinds = sorted(p.split(":")[0] for p in nocall["problems"])
+    assert kinds == ["impossible weather readings", "placeholder callsign"]
+    assert "position is 0°, 0°" in mis["W2NUL"]["problems"][0]

@@ -100,6 +100,9 @@ US or metric units. Weather alert messages are highlighted at the top. Click a s
 
 - **Packets per hour** and **channel use** for the last hour, with your own share of airtime.
 - **Who hears me:** the digipeaters and iGates that relayed your packets, how often and how far away.
+- **Misconfigured stations:** stations whose packets show a setup mistake, with what is wrong, how
+  the packet reached you and when it was last heard. It flags placeholder callsigns (`NOCALL`,
+  `N0CALL` and similar), positions of exactly 0°, 0°, and weather readings no sensor could produce.
 - **Health:** each connection, how long it has been up, and how much it has received.
 - Most active stations, busiest digipeaters, stations heard directly, longest direct contact,
   packet types and devices.

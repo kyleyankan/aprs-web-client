@@ -2224,6 +2224,16 @@ function renderStats(d) {
     const max = Math.max(...items.map((x) => x[key]));
     return `<ul class="rank">${items.map((x) => `<li><span>${click ? `<button class="link" data-station="${esc(x.call)}">${esc(x.call)}</button>` : esc(x.call ?? x.label)}</span><span class="n">${fmt(x[key])}</span><span class="bar" style="width:${Math.max(2, (100 * x[key]) / max)}%"></span></li>`).join("")}</ul>`;
   };
+  const mis = d.misconfigured || [];
+  $("#stats-misconf").innerHTML = mis.length ? `<table>
+    <thead><tr><th>Station</th><th>What's wrong</th><th>How it reached you</th><th>Packets</th><th>Last heard</th></tr></thead>
+    <tbody>${mis.map((m) => `<tr>
+      <td><button class="link" data-station="${esc(m.call)}">${esc(m.call)}</button><div class="small muted mono">${esc(m.dest)}</div></td>
+      <td>${m.problems.map((x) => `<div>${esc(x)}</div>`).join("")}<div class="small muted mono" title="Latest packet">${esc(m.example || "")}</div></td>
+      <td>${esc(viaLabel(m.via) || "")}${m.relayed_by.length ? ` · via ${esc(m.relayed_by.join(", "))}` : m.digipeated ? " · digipeated (relay didn't add its callsign)" : " · direct"}</td>
+      <td>${m.packets}</td>
+      <td class="small muted">${ago(m.last)} ago</td></tr>`).join("")}
+    </tbody></table>` : '<div class="empty">None heard in this window.</div>';
   $("#stats-top").innerHTML = rank(d.top_stations, "packets");
   $("#stats-digis").innerHTML = rank(d.top_digis, "packets");
   $("#stats-rf").innerHTML = rank(d.heard_on_rf, "packets");

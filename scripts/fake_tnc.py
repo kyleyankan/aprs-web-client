@@ -134,6 +134,9 @@ class FakeTnc:
                 aprs.encode_object("NETCTRL", lat + 0.02, lon + 0.1, "/", "c", "Net control tonight 7pm"),
             )
         )
+        # A misconfigured station: placeholder callsign and a weather program with no sensors.
+        if t % 4 == 0:
+            out.append(self.frame("NOCALL", "_11241804c000s255g255t3276r000p000P000h22b10140wDVP"))
         # A storm with wind radii, slowly tracking north-west.
         storm = aprs.encode_object("IDA", lat - 0.9 + t * 0.002, lon + 1.2 - t * 0.003, "\\", "@", "")
         out.append(self.frame("SIM1", storm + "315/012" + aprs.encode_storm("HC", 95, 115, 962, 25, 60, 90)))

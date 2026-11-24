@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
@@ -9,6 +10,69 @@ from typing import Any
 from app.models import Packet
 from app.services import aprs
 from app.services.packet_info import haversine_km, path_hops, used_digis
+
+# Callsigns that software ships with and operators forget to change.
+PLACEHOLDER_CALLS = {"NOCALL", "N0CALL", "MYCALL", "NOCALLS", "N0CALLS", "CALL", "CALLSIGN", "TEST"}
+_NULL_ISLAND_RE = re.compile(r"0000\.[0 ]{2}[NS].00000\.[0 ]{2}[EW]")
+_HAS_WX_RE = re.compile(r"g[\d.]{3}t[-\d.]{3}")
+# Raw fields a weather program sends when its sensors are missing: wind and gust
+# pinned at 255, or a temperature that overflows its three digits.
+_WX_SENTINEL_RE = re.compile(r"s255g255|g255t|t\d{4}(?=[rpPhbLl#]|$)")
+
+
+def _weather_problem(wx: dict[str, float]) -> str | None:
+    """Readings no real sensor produces: a disconnected or misread weather station."""
+    bad = []
+    if not -100 <= wx.get("temp_f", 60) <= 150:
+        bad.append(f"temperature {wx['temp_f']:g}°F")
+    for key, label in (("wind_mph", "wind"), ("gust_mph", "gust")):
+        if wx.get(key, 0) >= 200:
+            bad.append(f"{label} {wx[key]:g} mph")
+    if wx.get("humidity", 50) > 100:
+        bad.append(f"humidity {wx['humidity']:g}%")
+    if "pressure_mb" in wx and not 850 <= wx["pressure_mb"] <= 1090:
+        bad.append(f"pressure {wx['pressure_mb']:g} mb")
+    return "impossible weather readings: " + ", ".join(bad) if bad else None
+
+
+def misconfigured(rx: list[Packet]) -> list[dict[str, Any]]:
+    """Stations whose packets show a setup mistake: a placeholder callsign,
+    a position of exactly 0,0, or weather readings from a sensor that isn't there."""
+    found: dict[str, dict[str, Any]] = {}
+    for p in rx:
+        problems = []
+        if p.source.split("-")[0].upper() in PLACEHOLDER_CALLS:
+            problems.append("placeholder callsign: the operator never set their own")
+        if _NULL_ISLAND_RE.search(p.info):
+            problems.append("position is 0°, 0°: no location was set or the GPS has no fix")
+        if p.ptype == "weather" or _HAS_WX_RE.search(p.info):
+            sentinel = _WX_SENTINEL_RE.search(p.info)
+            if sentinel:
+                wx_problem: str | None = (
+                    f"impossible weather readings: the sensor isn't reporting (raw field {sentinel.group(0)})"
+                )
+            else:
+                pkt = aprs.parse(p.source, p.dest, [h for h in p.path.split(",") if h], p.info)
+                wx_problem = _weather_problem(pkt.weather) if pkt.weather else None
+            if wx_problem:
+                problems.append(wx_problem)
+        if not problems:
+            continue
+        name = p.source
+        e = found.setdefault(name, {"call": name, "problems": [], "packets": 0, "last": p.ts, "dest": p.dest})
+        e["packets"] += 1
+        # One line per kind of problem; the latest wording wins (readings change).
+        kinds = {x.split(":")[0]: x for x in e["problems"]} | {x.split(":")[0]: x for x in problems}
+        e["problems"] = list(kinds.values())
+        if p.ts >= e["last"]:
+            e |= {"last": p.ts, "dest": p.dest, "path": p.path, "via": p.via, "example": p.info.strip()[:120]}
+    out = sorted(found.values(), key=lambda e: e["last"], reverse=True)[:50]
+    for e in out:
+        e["last"] = e["last"].isoformat()
+        e["relayed_by"] = used_digis(e.get("path", ""))
+        e["digipeated"] = any(h["used"] for h in path_hops(e.get("path", "")))
+    return out
+
 
 BIT_STUFFING = 1.05  # average overhead of HDLC bit stuffing
 TAIL_S = 0.03  # trailing flags / TX tail
@@ -121,6 +185,7 @@ def compute(
         "heard_on_rf": [{"call": c, "packets": n} for c, n in last_hop_heard.most_common(10)],
         "types": dict(types.most_common()),
         "longest_direct": sorted(ranges.values(), key=lambda r: -r["km"])[:5],
+        "misconfigured": misconfigured(rx),
         "last_rx": last_rx.isoformat() if last_rx else None,
         "last_tx": last_tx.isoformat() if last_tx else None,
         "hourly": hourly,
