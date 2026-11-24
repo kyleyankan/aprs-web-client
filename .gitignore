@@ -1,0 +1,12 @@
+.env
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.db
+tiles/*
+!tiles/.gitkeep
+deploy/migration/
+.DS_Store
+.venv/
+docker-compose.override.yml

@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APRS Web Client</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%232b6cb0'/><path d='M16 6v20M9 11l7-5 7 5' stroke='white' stroke-width='3' fill='none'/></svg>">
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">📡</span> <strong id="mycall">APRS</strong></div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-view="map" role="tab"><span class="ico">🗺️</span>Map</button>
+      <button class="tab" data-view="messages" role="tab"><span class="ico">✉️</span>Messages <span class="badge" id="unread-badge" hidden>0</span></button>
+      <button class="tab" data-view="bulletins" role="tab"><span class="ico">📢</span>Bulletins <span class="badge" id="bln-badge" hidden>0</span></button>
+      <button class="tab" data-view="objects" role="tab"><span class="ico">📍</span>Objects</button>
+      <!-- On phones these live in the "More" sheet of the bottom bar. -->
+      <div class="tabs-more" id="tabs-more">
+        <button class="tab" data-view="packets" role="tab"><span class="ico">📋</span>Packets</button>
+        <button class="tab" data-view="weather" role="tab"><span class="ico">🌦️</span>Weather</button>
+        <button class="tab" data-view="stats" role="tab"><span class="ico">📊</span>Stats</button>
+        <button class="tab" data-view="settings" role="tab"><span class="ico">⚙️</span><span class="desk-only">⚙ </span>Settings</button>
+        <button class="tab" data-view="offline" role="tab"><span class="ico">💾</span>Offline maps <span class="badge info" id="dl-badge" hidden>…</span></button>
+      </div>
+      <button type="button" class="tab more-btn" id="more-btn" aria-haspopup="true"><span class="ico">☰</span><span id="more-label">More</span></button>
+    </nav>
+    <div class="bell" id="bell">
+      <button type="button" id="bell-btn" title="Alerts">🔔<span class="badge" id="bell-badge" hidden>0</span></button>
+      <div class="bell-menu" id="bell-menu" hidden></div>
+    </div>
+    <div class="src-filter" id="src-filter" hidden>
+      <button type="button" id="src-btn" title="Show only what was heard on these connections">Sources: All ▾</button>
+      <div class="src-menu" id="src-menu" hidden></div>
+    </div>
+    <button id="tx-toggle" class="tx-toggle" type="button" disabled>TX …</button>
+    <div class="status" id="tnc-status" title="">
+      <span class="dot"></span><span class="label">TNC: connecting…</span>
+    </div>
+  </header>
+
+  <div class="banner warn" id="tx-banner" hidden>
+    Transmit is disabled until you set your callsign in <a href="#" data-goto="settings">Settings</a>. You can still receive.
+  </div>
+  <div class="banner off" id="tx-off-banner" hidden>
+    <strong>Transmit is OFF.</strong> Nothing will be sent: no messages, acks, retries, objects or bulletins.
+    Queued items wait and resume when you turn TX back on.
+  </div>
+
+  <main>
+    <!-- ================= MAP ================= -->
+    <section class="view active" id="view-map">
+      <aside class="side" id="map-side">
+        <button type="button" class="side-handle" id="side-handle" aria-expanded="false"><span class="grip"></span><span id="side-handle-text">Stations</span></button>
+        <div class="side-tools">
+          <input type="search" id="station-search" placeholder="Search call or object…">
+          <select id="age-filter" title="Show stations heard within">
+            <option value="1">1 h</option>
+            <option value="3">3 h</option>
+            <option value="12">12 h</option>
+            <option value="24" selected>24 h</option>
+            <option value="168">7 d</option>
+            <option value="">All</option>
+          </select>
+        </div>
+        <div class="side-tools small">
+          <label><input type="checkbox" id="show-stations" checked> Stations</label>
+          <label><input type="checkbox" id="show-objects" checked> Objects</label>
+          <label><input type="checkbox" id="show-dead"> Killed</label>
+          <label title="Weather stations"><input type="checkbox" id="show-wx" checked> WX</label>
+          <label title="Digipeaters and gateways"><input type="checkbox" id="show-digis" checked> Digis</label>
+          <label title="Show what your hide rules are hiding (Settings → Map clutter)"><input type="checkbox" id="show-hidden"> Hidden <span id="hidden-count"></span></label>
+        </div>
+        <div id="station-detail" class="detail" hidden></div>
+        <div class="list-head"><span id="station-count">0</span> heard <button class="link" id="fit-btn">Fit all</button></div>
+        <ul id="station-list" class="station-list"></ul>
+      </aside>
+      <div class="map-wrap">
+        <canvas id="map"></canvas>
+        <div class="map-controls">
+          <button id="zoom-in" title="Zoom in">+</button>
+          <button id="zoom-out" title="Zoom out">−</button>
+        </div>
+        <div class="map-hint" id="map-hint" hidden></div>
+        <div class="route-box" id="route-box" hidden></div>
+        <div class="hover-info" id="hover-info" hidden></div>
+        <div class="map-cursor" id="map-cursor"></div>
+        <div class="map-basemap" id="map-opts">
+          <button type="button" class="map-opts-btn" id="map-opts-btn" aria-expanded="false">🗂 Layers</button>
+          <select id="basemap" title="Basemap"><option value="">Grid only</option></select>
+          <label class="map-toggle" title="Outline areas you downloaded"><input type="checkbox" id="show-areas" checked> Downloaded areas</label>
+          <label class="map-toggle" title="Green = saved for offline at this zoom; grey = not saved"><input type="checkbox" id="show-coverage"> Show saved tiles</label>
+          <label class="map-toggle" title="Outlines that objects carry: area objects and weather watch/warning polygons"><input type="checkbox" id="show-shapes" checked> Object areas</label>
+          <label class="map-toggle" title="How far back to draw where stations and objects have been">Tracks
+            <input type="range" id="track-range" min="0" max="9" step="1" value="3"> <span id="track-label">1 h</span></label>
+          <div class="map-prefetch" id="map-prefetch" hidden></div>
+        </div>
+        <div class="map-nobase" id="map-attrib"></div>
+        <div class="ctx-menu" id="ctx-menu" hidden>
+          <button data-act="object">Place object here</button>
+          <button data-act="copy">Copy coordinates</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= MESSAGES ================= -->
+    <section class="view" id="view-messages">
+      <aside class="side">
+        <form class="side-tools" id="new-convo">
+          <input id="new-convo-call" placeholder="New message to callsign…" maxlength="9" autocomplete="off">
+          <button type="submit">Open</button>
+        </form>
+        <div class="side-tools small">
+          <label><input type="checkbox" id="show-overheard"> Show overheard traffic</label>
+          <button type="button" class="link" id="services-btn" aria-expanded="false">Services ▾</button>
+        </div>
+        <div class="services" id="services" hidden></div>
+        <ul id="convo-list" class="convo-list"></ul>
+      </aside>
+      <div class="thread-wrap">
+        <div class="thread-head" id="thread-head"><span class="muted">Select a conversation</span></div>
+        <div class="thread" id="thread"></div>
+        <div class="service-bar" id="service-bar" hidden></div>
+        <div class="canned" id="canned" hidden></div>
+        <form class="compose" id="compose" hidden>
+          <textarea id="compose-text" rows="2" placeholder="Message…" maxlength="500"></textarea>
+          <div class="compose-side">
+            <span class="path-picker" id="compose-txon" title="Which connection to send this message on"></span>
+            <span class="path-picker" id="compose-path" title="Digipeater path for this message"></span>
+            <span class="counter" id="compose-counter">0/67</span>
+            <button type="submit" class="primary">Send</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- ================= BULLETINS ================= -->
+    <section class="view" id="view-bulletins">
+      <div class="page">
+        <div class="cols">
+          <div class="card grow">
+            <h2>Heard on air</h2>
+            <div class="side-tools small">
+              <label>Within
+                <select id="bln-age">
+                  <option value="6">6 h</option>
+                  <option value="24">24 h</option>
+                  <option value="72" selected>3 d</option>
+                  <option value="">All</option>
+                </select>
+              </label>
+            </div>
+            <h3>Bulletins <span class="hint">BLN0–9 · short-lived news for everyone</span></h3>
+            <div id="bln-heard"></div>
+            <h3>Announcements <span class="hint">BLNA–Z · longer-lived notices for everyone</span></h3>
+            <div id="ann-heard"></div>
+            <h3>Group bulletins <span class="hint">BLNn + group name · for people following that group</span></h3>
+            <div class="chips" id="bln-groups"></div>
+            <div id="grp-heard"></div>
+          </div>
+          <div class="card side-card">
+            <h2>Post a bulletin</h2>
+            <form id="bln-form" class="form">
+              <label>Kind
+                <select id="bln-kind">
+                  <option value="bulletin">Bulletin (everyone)</option>
+                  <option value="announcement">Announcement (everyone, long-lived)</option>
+                  <option value="group">Group bulletin</option>
+                </select>
+              </label>
+              <div class="row">
+                <label>Line
+                  <select id="bln-id"></select>
+                </label>
+                <label id="bln-group-wrap" hidden>Group <input id="bln-group" maxlength="5" placeholder="e.g. WX" pattern="[A-Za-z0-9]{0,5}"></label>
+              </div>
+              <label>Text <span class="counter" id="bln-counter">0/67</span>
+                <textarea id="bln-text" maxlength="67" rows="3" required></textarea>
+              </label>
+              <div class="row">
+                <label>Every (min) <input id="bln-interval" type="number" min="1" value="10"></label>
+                <label>Times <input id="bln-count" type="number" min="1" placeholder="until stopped"></label>
+              </div>
+              <label>Path <span class="path-picker" id="bln-path"></span></label>
+              <label>Send on <span class="path-picker" id="bln-txon"></span></label>
+              <p class="hint" id="bln-hint"></p>
+              <button type="submit" class="primary">Transmit</button>
+            </form>
+            <h3>My bulletins</h3>
+            <div id="bln-mine"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= OBJECTS ================= -->
+    <section class="view" id="view-objects">
+      <div class="page">
+        <div class="cols">
+          <div class="card side-card">
+            <h2 id="obj-form-title">New object</h2>
+            <form id="obj-form" class="form">
+              <label>Name <input id="obj-name" maxlength="9" required pattern="[ -~]{1,9}" autocomplete="off"></label>
+              <div class="row">
+                <label>Latitude <input id="obj-lat" type="number" step="0.00001" min="-90" max="90" required></label>
+                <label>Longitude <input id="obj-lon" type="number" step="0.00001" min="-180" max="180" required></label>
+              </div>
+              <button type="button" id="obj-pick">📍 Pick on map</button>
+              <label>Symbol</label>
+              <div class="sym-picker" id="obj-symbols"></div>
+              <div class="row">
+                <label>Table <input id="obj-table" maxlength="1" value="/" required></label>
+                <label>Code <input id="obj-code" maxlength="1" value="/" required></label>
+              </div>
+              <label>Area <span class="hint">drawn south and east of the position</span>
+                <select id="obj-area">
+                  <option value="">None</option>
+                  <option value="circle">Circle</option>
+                  <option value="ellipse">Ellipse</option>
+                  <option value="box">Box</option>
+                  <option value="triangle">Triangle</option>
+                  <option value="line">Line ↘</option>
+                  <option value="line-left">Line ↙</option>
+                </select>
+              </label>
+              <div id="obj-area-opts" hidden>
+                <div class="row">
+                  <label>Height (km) <input id="obj-area-h" type="number" min="1" step="1" value="10"></label>
+                  <label>Width (km) <input id="obj-area-w" type="number" min="1" step="1" value="10"></label>
+                </div>
+                <div class="row">
+                  <label>Colour <select id="obj-area-color"></select></label>
+                  <label class="check"><input type="checkbox" id="obj-area-fill"> Filled</label>
+                </div>
+                <div class="hint" id="obj-area-note"></div>
+              </div>
+              <label>Comment <span class="counter" id="obj-counter">0/43</span>
+                <input id="obj-comment" maxlength="43">
+              </label>
+              <div class="row">
+                <label>Every (min) <input id="obj-interval" type="number" min="1" value="10"></label>
+                <label>Times <input id="obj-count" type="number" min="1" placeholder="until killed"></label>
+              </div>
+              <label>Path <span class="path-picker" id="obj-path"></span></label>
+              <label>Send on <span class="path-picker" id="obj-txon"></span></label>
+              <div class="row">
+                <button type="submit" class="primary">Save &amp; transmit</button>
+                <button type="button" id="obj-reset">Clear</button>
+              </div>
+            </form>
+          </div>
+          <div class="card grow">
+            <h2>My objects</h2>
+            <div id="obj-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= PACKETS ================= -->
+    <section class="view" id="view-packets">
+      <div class="page full">
+        <div class="side-tools">
+          <input type="search" id="pkt-filter" placeholder="Filter (call, type, text)…">
+          <span class="small muted">Click a packet to inspect it and see its route.</span>
+          <label class="small"><input type="checkbox" id="pkt-pause"> Pause</label>
+        </div>
+        <div class="pkt-split">
+          <div class="table-wrap">
+            <table class="packets">
+              <thead><tr><th>Time</th><th></th><th>From</th><th>To / Path</th><th>Type</th><th>TNC</th><th>Info</th></tr></thead>
+              <tbody id="pkt-body"></tbody>
+            </table>
+          </div>
+          <aside class="pkt-detail" id="pkt-detail" hidden></aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= WEATHER ================= -->
+    <section class="view" id="view-weather">
+      <div class="page">
+        <div class="side-tools">
+          <label class="small">Units
+            <select id="wx-units"><option value="us">°F, mph, in</option><option value="metric">°C, km/h, mm</option></select>
+          </label>
+          <span class="small muted" id="wx-updated"></span>
+        </div>
+        <div class="card" id="wx-alerts-card" hidden style="margin-bottom:14px">
+          <h2>Weather alerts</h2><div id="wx-alerts"></div>
+        </div>
+        <div class="card"><h2>Weather stations</h2><div id="wx-table"></div></div>
+      </div>
+    </section>
+
+    <!-- ================= STATS ================= -->
+    <section class="view viz" id="view-stats">
+      <div class="page">
+        <div class="side-tools">
+          <label class="small">Window
+            <select id="stats-hours">
+              <option value="1">1 hour</option>
+              <option value="6">6 hours</option>
+              <option value="24" selected>24 hours</option>
+              <option value="168">7 days</option>
+            </select>
+          </label>
+          <span class="small muted" id="stats-updated"></span>
+        </div>
+        <div class="tiles" id="stats-tiles"></div>
+        <div class="cols">
+          <div class="card grow">
+            <h2>Packets per hour</h2>
+            <div class="legend"><span class="key rx"></span> Received <span class="key tx"></span> Sent</div>
+            <div class="chart" id="chart-hourly"></div>
+          </div>
+          <div class="card grow">
+            <h2>Channel use, last 60 minutes</h2>
+            <p class="hint" id="util-note"></p>
+            <div class="chart" id="chart-minutes"></div>
+          </div>
+        </div>
+        <div class="cols" style="margin-top:14px">
+          <div class="card grow" style="flex-basis:100%"><h2>Who hears me</h2>
+            <p class="hint" id="hm-summary"></p><div id="hm-table"></div>
+            <button type="button" id="hm-map" hidden>Show on map</button></div>
+          <div class="card grow"><h2>Health</h2><div id="stats-health"></div></div>
+          <div class="card grow"><h2>Most active stations</h2><div id="stats-top"></div></div>
+          <div class="card grow"><h2>Digipeaters relaying traffic</h2><div id="stats-digis"></div>
+            <h3>Heard directly on RF</h3><div id="stats-rf"></div></div>
+          <div class="card grow"><h2>Longest direct (no digi)</h2><div id="stats-range"></div>
+            <h3>Packet types</h3><div id="stats-types"></div>
+            <h3>Devices</h3><div id="stats-devices"></div></div>
+        </div>
+      </div>
+      <div class="chart-tip" id="chart-tip" hidden></div>
+    </section>
+
+    <!-- ================= SETTINGS ================= -->
+    <section class="view" id="view-settings">
+      <div class="page">
+        <form id="cfg-form" class="cols" novalidate>
+          <div class="card side-card">
+            <h2>Station</h2>
+            <div class="form">
+              <label>Callsign <input id="cfg-mycall" maxlength="9" autocomplete="off" required placeholder="e.g. N1ABC-1"></label>
+              <p class="hint">With optional SSID (-0 to -15). N0CALL turns transmitting off.</p>
+              <label>Digipeater path <input id="cfg-path" maxlength="80" placeholder="WIDE1-1,WIDE2-1"></label>
+              <p class="hint">Default for messages, objects and bulletins (each can override it). Leave empty for direct only. Destination: <code id="cfg-tocall"></code></p>
+              <label class="check" style="margin-top:10px"><input type="checkbox" id="cfg-status-on"> Send a status beacon</label>
+              <label>Status text <span class="counter" id="cfg-status-counter">0/62</span>
+                <input id="cfg-status-text" maxlength="62" placeholder="e.g. Monitoring 144.390, home evenings">
+              </label>
+              <label>Every
+                <select id="cfg-status-interval">
+                  <option value="1200">20 minutes</option>
+                  <option value="1800" selected>30 minutes</option>
+                  <option value="3600">60 minutes</option>
+                  <option value="7200">2 hours</option>
+                </select>
+              </label>
+              <label class="check"><input type="checkbox" id="cfg-queries"> Answer APRS queries</label>
+              <p class="hint">Replies automatically when another station asks for your position (?APRSP), status
+                (?APRSS), the path it took to reach you (?APRST, ?PING?) or who you hear direct (?APRSD), and to
+                general ?APRS? queries. Rate-limited; held while TX is off.</p>
+            </div>
+            <h2 style="margin-top:20px">Connections</h2>
+            <p class="hint">KISS TNCs (over TCP) and, optionally, APRS-IS (internet). Every enabled connection
+              receives; a packet heard on several is handled once. Outgoing packets go out on every connection
+              with <em>Transmit</em> ticked. Nothing is relayed between the internet and RF.</p>
+            <div id="cfg-tncs" class="tnc-list"></div>
+            <div class="row" style="display:flex;gap:6px">
+              <button type="button" id="cfg-tnc-add">+ Add KISS TNC</button>
+              <button type="button" id="cfg-is-add">+ Add APRS-IS</button>
+            </div>
+          </div>
+          <div class="card side-card">
+            <h2>My beacon</h2>
+            <div class="form">
+              <label class="check"><input type="checkbox" id="cfg-bcn-on"> Beacon my position</label>
+              <div class="row">
+                <label>Latitude <input id="cfg-bcn-lat" type="number" step="0.00001" min="-90" max="90"></label>
+                <label>Longitude <input id="cfg-bcn-lon" type="number" step="0.00001" min="-180" max="180"></label>
+              </div>
+              <div class="row">
+                <button type="button" id="cfg-bcn-pick">📍 Pick on map</button>
+                <button type="button" id="cfg-bcn-geo">Use this device's location</button>
+              </div>
+              <p class="hint" id="cfg-bcn-grid"></p>
+              <label>Symbol <span class="counter" id="cfg-bcn-symname"></span></label>
+              <div class="sym-picker" id="cfg-symbols"></div>
+              <div class="row">
+                <label>Table <input id="cfg-bcn-table" maxlength="1" value="/"></label>
+                <label>Code <input id="cfg-bcn-code" maxlength="1" value="-"></label>
+              </div>
+              <label>Comment <span class="counter" id="cfg-bcn-counter">0/43</span>
+                <input id="cfg-bcn-comment" maxlength="43" placeholder="e.g. Monitoring 144.390">
+              </label>
+              <label class="check"><input type="checkbox" id="cfg-phg-on"> Include PHG (power, height, gain)</label>
+              <div class="row" id="cfg-phg-row">
+                <label>Power W <input id="cfg-phg-power" type="number" min="0" max="81" value="25"></label>
+                <label title="Antenna height above average terrain">Height ft <input id="cfg-phg-height" type="number" min="10" max="5120" value="20"></label>
+                <label>Gain dBi <input id="cfg-phg-gain" type="number" min="0" max="9" value="3"></label>
+                <label>Direction
+                  <select id="cfg-phg-dir">
+                    <option value="0">Omni</option><option value="45">NE</option><option value="90">E</option>
+                    <option value="135">SE</option><option value="180">S</option><option value="225">SW</option>
+                    <option value="270">W</option><option value="315">NW</option><option value="360">N</option>
+                  </select>
+                </label>
+              </div>
+              <p class="hint" id="cfg-phg-note"></p>
+              <label>Beacon path <span class="path-picker" id="cfg-bcn-path"></span></label>
+              <label>Send beacon and status on <span class="path-picker" id="cfg-bcn-txon"></span></label>
+              <label>Every
+                <select id="cfg-bcn-interval">
+                  <option value="600">10 minutes</option>
+                  <option value="1200">20 minutes</option>
+                  <option value="1800" selected>30 minutes</option>
+                  <option value="3600">60 minutes</option>
+                </select>
+              </label>
+              <p class="hint" id="cfg-bcn-status"></p>
+              <p class="hint">Preview: <code id="cfg-bcn-preview"></code></p>
+              <button type="button" id="cfg-bcn-now">Beacon now</button>
+              <p class="hint">Beacon now sends what's in this form, saved or not, so you can try a setting before saving it.</p>
+            </div>
+          </div>
+          <div class="card side-card">
+            <h2>Messages</h2>
+            <div class="form">
+              <label>Canned replies (one per line)
+                <textarea id="cfg-canned" rows="4" maxlength="1000"></textarea></label>
+              <label>Groups to listen to <input id="cfg-groups" maxlength="120" placeholder="CQ,QST,ALL"></label>
+              <p class="hint">Messages sent to these names show up as group conversations. Group messages aren't acked or retried.</p>
+              <label>Bulletin groups to follow <input id="cfg-bln-groups" maxlength="120" placeholder="all groups"></label>
+              <p class="hint">Group bulletins (like <code>BLN1WX</code>) from these groups are shown and counted as new. Leave empty to follow every group heard.</p>
+              <label class="check"><input type="checkbox" id="cfg-away-on"> Auto-reply when away</label>
+              <label>Away message <input id="cfg-away-text" maxlength="60"></label>
+              <p class="hint">Sent once an hour per station, prefixed <code>AA:</code>. Never sent in reply to queries or other auto-replies.</p>
+            </div>
+            <h2 style="margin-top:20px">Alerts</h2>
+            <div class="form">
+              <label>Watch list (one callsign per line, * = wildcard)
+                <textarea id="cfg-watch" rows="3" maxlength="2000" placeholder="W1AW&#10;N1ABC-*"></textarea></label>
+              <label>Alert when a station comes within (km, 0 = off)
+                <input id="cfg-alert-range" type="number" min="0" max="500" value="0"></label>
+              <label class="check"><input type="checkbox" id="cfg-alert-emerg"> Alert on Mic-E Emergency status</label>
+              <label class="check"><input type="checkbox" id="pref-sound"> Play a sound (this browser only)</label>
+            </div>
+            <h2 style="margin-top:20px">Map clutter</h2>
+            <div class="form">
+              <label>Hide rules (one per line, * = wildcard; matches name or sender)
+                <textarea id="cfg-hide" rows="3" maxlength="2000" placeholder="WORK*&#10;N1ABC-15"></textarea></label>
+              <p class="hint">Hidden stations are still received and stored. Tick “Hidden” on the map to see them.</p>
+            </div>
+          </div>
+          <div class="card grow save-card">
+            <h2>Save</h2>
+            <p class="hint">Changes apply immediately and are kept across restarts (they override <code>.env</code>).
+              Changing the TNC reconnects it. With the beacon on, saving a new position or symbol transmits it right away.</p>
+            <div class="row">
+              <button type="submit" class="primary" id="cfg-save">Save settings</button>
+              <button type="button" id="cfg-revert">Discard changes</button>
+            </div>
+            <p class="small" id="cfg-dirty"></p>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- ================= OFFLINE MAPS ================= -->
+    <section class="view" id="view-offline">
+      <div class="page">
+        <div class="cols">
+          <div class="card side-card">
+            <h2>Download an area</h2>
+            <form id="dl-form" class="form">
+              <label>Source <select id="dl-provider"></select></label>
+              <div class="row">
+                <button type="button" id="dl-use-view">Use current map view</button>
+                <button type="button" id="dl-show-map">Go to map</button>
+              </div>
+              <div class="row">
+                <label>North <input id="dl-north" type="number" step="0.0001" min="-85" max="85" required></label>
+                <label>South <input id="dl-south" type="number" step="0.0001" min="-85" max="85" required></label>
+              </div>
+              <div class="row">
+                <label>West <input id="dl-west" type="number" step="0.0001" min="-180" max="180" required></label>
+                <label>East <input id="dl-east" type="number" step="0.0001" min="-180" max="180" required></label>
+              </div>
+              <div class="row">
+                <label>Min zoom <input id="dl-zmin" type="number" min="0" max="20" value="0" required></label>
+                <label>Max zoom <input id="dl-zmax" type="number" min="0" max="20" value="12" required></label>
+              </div>
+              <p class="hint" id="dl-estimate">Choose an area.</p>
+              <p class="hint">Zoom guide: 8 ≈ region, 11 ≈ county, 13 ≈ town streets, 15–16 ≈ street detail.
+                Each extra zoom level is ~4× the tiles. Already-downloaded tiles are skipped, so
+                re-running a download resumes it.</p>
+              <button type="submit" class="primary" id="dl-start">Download</button>
+            </form>
+          </div>
+          <div class="card grow">
+            <h2>Progress</h2>
+            <div id="dl-job" class="empty">No download yet.</div>
+            <h2 style="margin-top:20px">Stored offline</h2>
+            <div id="dl-layers"></div>
+            <p class="hint" id="dl-autocache"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toasts" class="toasts"></div>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# Local development: hot reload, test tooling, source bind-mounted.
+# Copy this file to docker-compose.override.yml (which git ignores) to use it:
+#     cp docker-compose.dev.yml docker-compose.override.yml
+services:
+  web:
+    build:
+      target: dev
+    environment:
+      # File events don't cross Docker Desktop/VM bind mounts; poll instead.
+      WATCHFILES_FORCE_POLLING: "true"
+    volumes:
+      - .:/app
+      - ./tiles:/tiles  # writable: downloaded tiles go to ./tiles/cache

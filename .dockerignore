@@ -1,0 +1,10 @@
+.env
+.git
+**/__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+tiles
+*.db
+deploy/migration
+docker-compose.override.yml

@@ -1,0 +1,11 @@
+# Server overrides: keep data in host folders under $DATA_DIR instead of
+# Docker volumes / the project folder. Enabled on the server through
+# COMPOSE_FILE=docker-compose.yml:docker-compose.server.yml in its .env
+# (which also leaves out the development override file).
+services:
+  web:
+    volumes:
+      - ${DATA_DIR:?set DATA_DIR in .env}/tiles:/tiles
+  db:
+    volumes:
+      - ${DATA_DIR:?set DATA_DIR in .env}/pgdata:/var/lib/postgresql/data
