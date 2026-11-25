@@ -299,6 +299,10 @@ export class MapView {
       text: cs.getPropertyValue("--map-text").trim() || "#1a202c",
       halo: cs.getPropertyValue("--map-halo").trim() || "rgba(255,255,255,.85)",
       accent: cs.getPropertyValue("--accent").trim() || "#3182ce",
+      // Over darkened tiles the grid, the labels and their outlines use the dark theme's colours,
+      // whatever the page's own theme is.
+      ...(this._darkNow() ? { grid: "rgba(160, 190, 230, .14)", gridLabel: "rgba(160, 190, 230, .4)",
+                              text: "#e6e9ee", halo: "rgba(15, 20, 27, .88)" } : {}),
     };
   }
 
@@ -401,6 +405,38 @@ export class MapView {
   }
 
   setShowShapes(on) { this.showShapes = on; this.redraw(); }
+
+  // Dark map: draw the saved tiles with their lightness flipped (white paper becomes dark, dark
+  // lines become light) while each colour keeps its hue, so water stays blue and woods green.
+  setDarkTiles(on) { this.darkTiles = !!on; this.redraw(); }
+  // Photographs are dark already and look wrong flipped.
+  _darkNow() { return this.darkTiles && this.layer && !/imagery/i.test(this.layer); }
+
+  // The tile to draw: the image itself, or its darkened copy (made once per tile and kept).
+  _shade(img) {
+    if (!this._darkNow()) return img;
+    if (img._dark !== undefined) return img._dark || img;
+    img._dark = null; // null = could not be made; draw the original
+    try {
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const g = c.getContext("2d", { willReadFrequently: true });
+      g.drawImage(img, 0, 0);
+      const px = g.getImageData(0, 0, c.width, c.height), d = px.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const r = d[i], gr = d[i + 1], b = d[i + 2];
+        const flip = 255 - Math.max(r, gr, b) - Math.min(r, gr, b); // new lightness, same hue
+        const grey = (r + gr + b) / 3 + flip;
+        // Mute the colours a little, keep them off pure black, and tint towards the app's dark blue.
+        d[i] = 20 + (grey + (r + flip - grey) * 0.75) * 0.80;
+        d[i + 1] = 25 + (grey + (gr + flip - grey) * 0.75) * 0.80;
+        d[i + 2] = 33 + (grey + (b + flip - grey) * 0.75) * 0.80;
+      }
+      g.putImageData(px, 0, 0);
+      img._dark = c;
+    } catch { /* a tile the browser will not let us read: leave it as it is */ }
+    return img._dark || img;
+  }
 
   // Area objects and multiline polygons/lines that stations and objects carry.
   _drawShapes(t) {
@@ -540,7 +576,7 @@ export class MapView {
             const img = this._tile(pz, px, py, false);
             if (img) {
               const sub = TILE / f;
-              ctx.drawImage(img, (wx % f) * sub, (ty % f) * sub, sub, sub, sx, sy, size, size);
+              ctx.drawImage(this._shade(img), (wx % f) * sub, (ty % f) * sub, sub, sub, sx, sy, size, size);
               break;
             }
           }
@@ -552,7 +588,7 @@ export class MapView {
   _drawTile(z, x, y, sx, sy, size) {
     const img = this._tile(z, x, y, true);
     if (!img) return false;
-    this.ctx.drawImage(img, sx, sy, size + 0.5, size + 0.5);
+    this.ctx.drawImage(this._shade(img), sx, sy, size + 0.5, size + 0.5);
     return true;
   }
 

@@ -1958,6 +1958,16 @@ function applyAreas() {
 }
 $("#show-areas").addEventListener("change", applyAreas);
 $("#show-shapes").addEventListener("change", () => map.setShowShapes($("#show-shapes").checked));
+// Dark map: on or off as last chosen; before any choice it follows the device's dark setting.
+{
+  const saved = localStorage.getItem("darkMap");
+  $("#dark-map").checked = saved === null ? matchMedia("(prefers-color-scheme: dark)").matches : saved === "1";
+  map.setDarkTiles($("#dark-map").checked);
+  $("#dark-map").addEventListener("change", () => {
+    localStorage.setItem("darkMap", $("#dark-map").checked ? "1" : "0");
+    map.setDarkTiles($("#dark-map").checked);
+  });
+}
 
 let covTimer = null, covKey = "";
 function refreshCoverage(force = false) {

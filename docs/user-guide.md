@@ -17,7 +17,7 @@ Everything heard with a position: stations, objects and items.
 - **Hover a marker** to trace the route its last packet took to you.
 - **The list on the left** (a pull-up drawer on a phone) is searchable and has an age filter and
   toggles for stations, objects, killed objects, weather stations, digipeaters and hidden ones.
-- **Layers** (top left of the map) holds the basemap choice, the outlines of downloaded map areas,
+- **Layers** (top left of the map) holds the basemap choice, the **Dark map** switch, the outlines of downloaded map areas,
   the saved-tile overlay, **Object areas**, and the **Tracks** slider, which draws where things have
   been from 15 minutes back to 7 days.
 - **Right-click** (long-press on a phone) to place an object or copy the coordinates.

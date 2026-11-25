@@ -21,6 +21,13 @@ background, up to 1,500 tiles per view. A badge on the map shows progress.
 Tiles already saved are skipped, so running the same download again resumes one that was
 interrupted. A single download is limited to 150,000 tiles; split a larger area into several.
 
+## A dark map
+
+Tick **Dark map** under Layers to darken the basemap: light paper turns dark, lines and labels turn
+light, and colours keep their hue, so water stays blue. It is done in your browser with the tiles
+you already have, so it needs no extra download or storage and works offline. Imagery is left as it
+is. The choice is remembered in that browser; before you choose, it follows your device's dark setting.
+
 ## Seeing what you have
 
 - **Stored offline** on the Offline maps page lists each downloaded area with its size and zoom
