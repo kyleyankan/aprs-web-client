@@ -1,4 +1,4 @@
-import { MapView, maidenhead } from "./map.js";
+import { LINK_COLORS, MapView, maidenhead } from "./map.js";
 import { COMMON_SYMBOLS, symbolHtml, symbolName } from "./symbols.js";
 
 const $ = (sel) => document.querySelector(sel);
@@ -132,6 +132,7 @@ function setSources(sel) {
   renderSourceFilter();
   applyFilter(); renderConversations(); renderBulletins(); renderPackets();
   if (state.view === "stats") loadStats();
+  if ($("#show-links").checked) loadLinks();
 }
 
 // ------------------------------------------------------------ path picker
@@ -416,6 +417,18 @@ function areaText(a) {
     + (a.corridor_mi ? ` · corridor ${a.corridor_mi} mi each side` : "");
 }
 
+// One station's radio links: who it reached or was heard by, how often, how recently.
+function linksHtml(name, list) {
+  const rows = list.slice().sort((p, q) => q.packets - p.packets).slice(0, 12).map((l) => {
+    const other = l.a === name ? l.b : l.a;
+    const out = l.a === name ? l.a_to_b : l.b_to_a, back = l.a === name ? l.b_to_a : l.a_to_b;
+    const dir = out && back ? `heard both ways (${out} out, ${back} back)` : out ? `${esc(other)} heard it ${out}×` : `it heard ${esc(other)} ${back}×`;
+    return `<div class="link-row"><span class="swatch" style="background:${LINK_COLORS[l.health]}"></span><button class="link" data-station="${esc(other)}">${esc(other)}</button>
+      <span class="small muted">${l.health} · ${dir}${l.km != null ? ` · ${l.km} km` : ""} · last ${ago(l.last_heard)} ago</span></div>`;
+  }).join("");
+  return rows + (list.length > 12 ? `<div class="small muted">and ${list.length - 12} more</div>` : "");
+}
+
 function renderStationDetail() {
   const el = $("#station-detail");
   const st = state.selected && state.stations.get(state.selected);
@@ -433,6 +446,8 @@ function renderStationDetail() {
   if (st.status) rows.push(["Status", esc(st.status)]);
   if (st.path) rows.push(["Path", `<span class="mono">${esc(st.path)}</span>`]);
   if (st.device) rows.push(["Device", esc(st.device)]);
+  const myLinks = (state.links || []).filter((l) => l.a === st.name || l.b === st.name);
+  if (myLinks.length) rows.push(["Radio links", linksHtml(st.name, myLinks)]);
   if (st.heard_on && connections().length > 1) rows.push(["Heard on", Object.entries(st.heard_on).map(([id, ts]) => `${esc(connName(id))} (${ago(ts)} ago)`).join(", ")]);
   rows.push(["Heard", `${fmtDateTime(st.last_heard)} (${ago(st.last_heard)} ago) · ${st.packet_count} pkts`]);
   const msgTarget = st.kind === "station" ? st.name : st.source;
@@ -1400,6 +1415,13 @@ async function loadStationPackets(name) {
   if (wrap) wrap.innerHTML = html;
 }
 $("#station-detail").addEventListener("click", async (e) => {
+  const other = e.target.closest(".link-row [data-station]");
+  if (other) {  // jump to the station at the other end of a radio link
+    const st = state.stations.get(other.dataset.station);
+    if (!st) { toast(`${other.dataset.station} has no entry of its own yet`, true); return; }
+    selectStation(st.name, true);
+    return;
+  }
   const li = e.target.closest("li[data-pkt]");
   if (!li) return;
   try { showRoute(await api(`/api/packets/${li.dataset.pkt}`)); } catch (err) { toast(err.message, true); }
@@ -1958,6 +1980,27 @@ function applyAreas() {
 }
 $("#show-areas").addEventListener("change", applyAreas);
 $("#show-shapes").addEventListener("change", () => map.setShowShapes($("#show-shapes").checked));
+// Links layer: which stations reached each other by radio, from the paths of the packets heard.
+async function loadLinks() {
+  if (!$("#show-links").checked) { state.links = null; map.setLinks(null); $("#links-note").textContent = ""; renderStationDetail(); return; }
+  try {
+    const d = await api(`/api/links?hours=${$("#links-hours").value}${sourcesParam()}`);
+    state.links = d.links;
+    map.setLinks(d.links.filter((l) => l.a_lat != null));
+    const b = d.by_health;
+    $("#links-note").textContent = d.count
+      ? `${b.strong} strong · ${b.fair} fair · ${b.weak} weak${d.unplaced ? ` · ${d.unplaced} not on the map` : ""}`
+      : "none seen";
+    renderStationDetail();
+  } catch (err) { $("#links-note").textContent = "could not load"; }
+}
+$("#show-links").checked = localStorage.getItem("showLinks") === "1";
+if (["1", "6", "24", "72"].includes(localStorage.getItem("linksHours"))) $("#links-hours").value = localStorage.getItem("linksHours");
+$("#show-links").addEventListener("change", () => { localStorage.setItem("showLinks", $("#show-links").checked ? "1" : "0"); loadLinks(); });
+$("#links-hours").addEventListener("change", () => { localStorage.setItem("linksHours", $("#links-hours").value); loadLinks(); });
+setInterval(() => { if ($("#show-links").checked && state.view === "map") loadLinks(); }, 60000);
+loadLinks();
+
 // Dark map: on or off as last chosen; before any choice it follows the device's dark setting.
 {
   const saved = localStorage.getItem("darkMap");

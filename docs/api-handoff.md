@@ -88,6 +88,9 @@ Options every list takes:
 | `limit` | `limit=50` | Most items to return (default 500; 200 for packets) |
 | `via` | `via=tnc1` | Only what that connection heard |
 
+`/api/v1/links` is the exception: it lists pairs of stations that reached each other by radio,
+under `links`, and takes `hours` in place of `since`. See [api.md](api.md#links).
+
 ## What each answer looks like
 
 ### A station: `GET /api/v1/stations`

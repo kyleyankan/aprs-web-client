@@ -23,7 +23,7 @@ from app.models import (
     TrackPoint,
     WeatherReport,
 )
-from app.services import aprs, stats
+from app.services import aprs, links, stats
 from app.services.aprs import AprsError
 from app.services.packet_info import analyze, haversine_km, path_hops, used_digis
 from app.services.station import AprsStation, TxDisabled
@@ -142,6 +142,52 @@ async def get_stats(
         ],
     }
     return data
+
+
+async def link_map(s: AsyncSession, station: AprsStation, hours: float, via: str | None) -> dict[str, object]:
+    """Radio links shown by the packets of the last ``hours`` (see app/services/links.py)."""
+    now = utcnow()
+    q = (
+        select(Packet.source, Packet.path, Packet.ts, Packet.via, func.substr(Packet.info, 1, 1))
+        .where(Packet.direction == "rx", Packet.ts >= now - timedelta(hours=hours))
+        .limit(300_000)
+    )
+    wanted = _ids(via)
+    rows = [
+        (r[0], r[1], r[2], r[3], r[4] or "")
+        for r in (await s.execute(q)).tuples()
+        if wanted is None or wanted & {v for v in (r[3] or "").split(",") if v}
+    ]
+    cfg = station.cfg
+    where = await s.execute(
+        select(Station.name, Station.lat, Station.lon).where(
+            Station.kind == "station", Station.lat.is_not(None)
+        )
+    )
+    positions = {
+        name.upper(): (lat, lon) for name, lat, lon in where.tuples() if lat is not None and lon is not None
+    }
+    if cfg.beacon_lat is not None and cfg.beacon_lon is not None:
+        positions[station.mycall.upper()] = (cfg.beacon_lat, cfg.beacon_lon)
+    return links.compute(
+        rows,
+        now=now,
+        hours=hours,
+        mycall=station.mycall,
+        radio_ids={t.id for t in cfg.tncs if t.kind == "kiss"},
+        positions=positions,
+    )
+
+
+@router.get("/links")
+async def get_links(
+    s: SessionDep,
+    station: StationDep,
+    hours: Annotated[float, Query(ge=0.25, le=168)] = 24,
+    via: Annotated[str | None, Query(max_length=200, description="connection ids, comma separated")] = None,
+) -> dict[str, object]:
+    """Which stations have reached each other by radio, and how well, for the map's Links layer."""
+    return await link_map(s, station, hours, via)
 
 
 def _ids(via: str | None) -> set[str] | None:

@@ -92,6 +92,10 @@
           <label class="map-toggle" title="Outline areas you downloaded"><input type="checkbox" id="show-areas" checked> Downloaded areas</label>
           <label class="map-toggle" title="Green = saved for offline at this zoom; grey = not saved"><input type="checkbox" id="show-coverage"> Show saved tiles</label>
           <label class="map-toggle" title="Outlines that objects carry: area objects and weather watch/warning polygons"><input type="checkbox" id="show-shapes" checked> Object areas</label>
+          <label class="map-toggle" title="Lines between stations that reached each other by radio, worked out from the paths of the packets heard. Green = carried several packets and one recently, amber = more than one, grey dashes = seldom or not lately. An arrow means it was only heard one way."><input type="checkbox" id="show-links"> Links
+            <select id="links-hours" title="How far back to look for links">
+              <option value="1">1 h</option><option value="6">6 h</option><option value="24" selected>24 h</option><option value="72">3 d</option>
+            </select><span id="links-note" class="muted"></span></label>
           <label class="map-toggle" title="How far back to draw where stations and objects have been">Tracks
             <input type="range" id="track-range" min="0" max="9" step="1" value="3"> <span id="track-label">1 h</span></label>
           <div class="map-prefetch" id="map-prefetch" hidden></div>

@@ -6,6 +6,7 @@
     GET /api/v1/stations/{name} one station, object or item (optionally with its track)
     GET /api/v1/messages        messages heard (to us, and overheard between others)
     GET /api/v1/bulletins       bulletins, announcements and group bulletins heard
+    GET /api/v1/links           which stations reached each other by radio, and how well
     GET /api/v1/packets         the raw packets, newest first
 
 Nothing here changes anything or transmits. The addresses and field names under /api/v1
@@ -249,6 +250,7 @@ async def index(s: SessionDep, station: StationDep) -> dict[str, Any]:
             "one station or object": "/api/v1/stations/{name}",
             "messages": "/api/v1/messages",
             "bulletins": "/api/v1/bulletins",
+            "links": "/api/v1/links",
             "packets": "/api/v1/packets",
         },
         "documentation": "docs/api.md in the project; interactive at /docs",
@@ -447,6 +449,20 @@ async def bulletins(
             }
         )
     return _page(items[:limit], total=len(items))
+
+
+@router.get("/links")
+async def radio_links(
+    s: SessionDep,
+    station: StationDep,
+    hours: Annotated[float, Query(ge=0.25, le=168, description="how far back to look (default 24)")] = 24,
+    via: Via = None,
+) -> dict[str, Any]:
+    """Which stations have reached each other by radio, worked out from the paths of the packets
+    heard in the last ``hours``, with how often and how recently each link carried one."""
+    from app.api.routes import link_map
+
+    return dict(await link_map(s, station, hours, via))
 
 
 @router.get("/packets", response_model=None)

@@ -485,3 +485,8 @@ button.danger-solid { background: var(--bad); border-color: var(--bad); color: #
 .service-bar button { font-size: 12px; padding: 2px 8px; border-radius: 12px; min-height: 0; }
 .service-bar + .canned, .service-bar + .compose { border-top: none; }
 .services > * { flex-shrink: 0; }
+
+/* ---- map: links layer */
+.map-toggle select { font-size: 12px; padding: 0 2px; min-height: 0; }
+#links-note { font-size: 11px; }
+.link-row { display: flex; flex-wrap: wrap; gap: 2px 6px; align-items: baseline; margin-bottom: 3px; }

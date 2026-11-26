@@ -1334,3 +1334,28 @@ async def test_v1_api_key_and_cross_origin(env: tuple[httpx.AsyncClient, TncStub
     assert (await client.get("/api/v1/stations?key=s3cret")).status_code == 200
     assert (await client.get("/api/v1/stations", headers={"X-API-Key": "s3cret"})).status_code == 200
     assert (await client.get("/api/status")).status_code == 200  # the web page's own API is separate
+
+
+async def test_links_between_stations(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    client, stub, station = env
+    await client.put(
+        "/api/config",
+        json=(await client.get("/api/config")).json() | {"beacon_lat": 49.05, "beacon_lon": -72.03},
+    )
+    await stub.send("W1AW", "=4903.50N/07201.75W-Home")  # the stub relays through WIDE1-1*: no callsign
+    await stub.send_path("DIGI1", "=4910.00N/07210.00W#Digi", [])
+    await stub.send_path("W1AW", "=4903.50N/07201.75W-Home again", ["DIGI1*", "WIDE2-1"])
+
+    async def seen() -> bool:
+        return (await client.get("/api/links?hours=1")).json()["count"] == 2
+
+    await eventually(seen)
+    d = (await client.get("/api/links?hours=1")).json()
+    by = {(i["a"], i["b"]): i for i in d["links"]}
+    me = station.mycall
+    assert set(by) == {tuple(sorted(("DIGI1", me))), ("DIGI1", "W1AW")}
+    mine = by[tuple(sorted(("DIGI1", me)))]
+    assert mine["mine"] and mine["packets"] == 2 and mine["health"] == "fair" and mine["km"] > 5
+    assert not by[("DIGI1", "W1AW")]["mine"]
+    assert (await client.get("/api/v1/links?hours=1")).json()["count"] == 2
+    assert (await client.get("/api/links?hours=1&via=nothing")).json()["count"] == 0

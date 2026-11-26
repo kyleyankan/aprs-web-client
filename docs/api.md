@@ -35,6 +35,7 @@ Use your server's address in place of `localhost:8000`.
 | `GET /api/v1/stations/{name}` | One station, object or item |
 | `GET /api/v1/messages` | Messages heard |
 | `GET /api/v1/bulletins` | Bulletins, announcements and group bulletins heard |
+| `GET /api/v1/links` | Which stations reached each other by radio, and how well |
 | `GET /api/v1/packets` | The raw packets |
 
 ## Lists
@@ -147,6 +148,38 @@ Each item has `ts`, `direction` (`in`, `overheard` or `out`), `from`, `to`, `tex
 Each item has `kind`, `id` (such as `BLN2WX`), `line`, `group`, `from`, `text`, `first_heard`,
 `last_heard`, `heard_count`, `own` and `via`. A station that sends the same line again replaces its
 text, so each line appears once.
+
+## Links
+
+`/api/v1/links` lists the pairs of stations that have reached each other by radio, worked out from
+the paths of the packets heard. It takes `hours` (how far back to look, 0.25 to 168, default 24) and
+`via`. It does not take `since` or `limit`, and its list is called `links`:
+
+```json
+{
+  "window_hours": 24,
+  "generated": "2026-11-26T22:56:02.114+00:00",
+  "count": 261,
+  "unplaced": 57,
+  "by_health": { "strong": 65, "fair": 88, "weak": 108 },
+  "links": [ ... ]
+}
+```
+
+Each link:
+
+| Field | Meaning |
+|---|---|
+| `a`, `b` | The two stations, in alphabetical order |
+| `a_to_b`, `b_to_a` | Packets that went each way (`a_to_b`: `b` heard `a`) |
+| `packets`, `both_ways` | The total, and whether it was heard in both directions |
+| `first_heard`, `last_heard` | When the link first and last carried a packet in the window |
+| `health` | `strong` (6 or more packets, one recently), `fair` (2 or more) or `weak` |
+| `mine` | `true` when your own station is one end |
+| `a_lat`, `a_lon`, `b_lat`, `b_lon`, `km` | Positions and distance, present only when both stations have a known position |
+
+`unplaced` counts the links missing a position. A digipeater that leaves only an alias in the path
+cannot be identified, so links through it are not listed.
 
 ## Packets
 

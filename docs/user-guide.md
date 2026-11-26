@@ -23,6 +23,30 @@ Everything heard with a position: stations, objects and items.
 - **Right-click** (long-press on a phone) to place an object or copy the coordinates.
 - When zoomed out, markers that would overlap fold into a count bubble. Click it to zoom in.
 
+### Links between stations
+
+Tick **Links** under Layers to draw a line between every pair of stations that have reached each
+other by radio in the chosen time window (1 hour to 3 days).
+
+The links are worked out from the path each packet records. A packet from A relayed by digipeater
+D and heard by you shows two links: A to D, and D to you. A packet from APRS-IS shows who the
+iGate heard.
+
+| Line | Meaning |
+|---|---|
+| Green | Strong: the link carried several packets, one of them recently |
+| Amber | Fair: it carried more than one |
+| Grey dashes | Weak: it carried one packet, or none for a long while |
+| Thicker | More packets |
+| With an arrow | Heard one way only; the arrow points at the station that heard |
+
+Click or hover a station to pick out its own links; its details panel lists each one with the
+count in each direction, the distance and when it last carried a packet.
+
+Two limits. A digipeater that puts only an alias such as `WIDE1` in the path, not its callsign,
+cannot be identified, so links through it are missing. And this is not signal strength: a link is
+rated by how often and how recently it worked, which also depends on how often the station sends.
+
 ### Shapes on the map
 
 Some objects describe an area, and the map draws it:

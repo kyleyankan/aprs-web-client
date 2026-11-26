@@ -34,6 +34,9 @@ export function maidenhead(lat, lon, chars = 6) {
   return out;
 }
 
+// Radio links between stations: how often and how recently each carried a packet.
+export const LINK_COLORS = { strong: "#1e9e4a", fair: "#d9a400", weak: "#8a8f98" };
+
 const KIND_COLORS = {
   station: "#2b6cb0",
   object: "#c05621",
@@ -94,6 +97,8 @@ export class MapView {
   setSelected(name) { this.selected = name; this.redraw(); }
   setTrack(points) { this.track = points || []; this.redraw(); }
   setTracks(tracks) { this.tracks = tracks || new Map(); this.redraw(); }
+  // Links layer: [{a, b, a_lat, a_lon, b_lat, b_lon, health, packets, a_to_b, b_to_a}] or null for off.
+  setLinks(links) { this.links = links && links.length ? links : null; this.redraw(); }
   setSpokes(me, pts) { this.spokes = me && pts.length ? { me, pts } : null; this.redraw(); }
   setLayer(layer) {
     this.layer = layer ? layer.id : null;
@@ -317,6 +322,7 @@ export class MapView {
     this._drawGrid(t);
     this._drawAreas(t);
     this._drawShapes(t);
+    this._drawLinks(t);
     this._drawTrack(t);
     this._drawStations(t);
     this._drawSpokes(t);
@@ -327,6 +333,48 @@ export class MapView {
   // Tile zoom the map is currently drawing from (what offline coverage means).
   tileZoom() {
     return Math.max(this.minTileZoom, Math.min(this.maxTileZoom, Math.round(this.zoom)));
+  }
+
+  // One line per pair of stations that reached each other by radio. Colour is the link's health,
+  // thickness how many packets it carried; a one-way link has an arrow towards who heard it.
+  // With a station selected or hovered, its own links stand out and the rest fade.
+  _drawLinks(t) {
+    if (!this.links) return;
+    const ctx = this.ctx;
+    const focus = this.hovered || this.selected;
+    const focused = focus ? focus.toUpperCase() : null;
+    const hasFocus = focused && this.links.some((l) => l.a === focused || l.b === focused);
+    const order = { weak: 0, fair: 1, strong: 2 };
+    const list = [...this.links].sort((p, q) => order[p.health] - order[q.health]);
+    ctx.lineCap = "round";
+    for (const l of list) {
+      const [x1, y1] = this.lonLatToScreen(l.a_lon, l.a_lat);
+      const [x2, y2] = this.lonLatToScreen(l.b_lon, l.b_lat);
+      if (Math.max(x1, x2) < 0 || Math.max(y1, y2) < 0 || Math.min(x1, x2) > this.width || Math.min(y1, y2) > this.height) continue;
+      const mine = hasFocus && (l.a === focused || l.b === focused);
+      const w = Math.min(5, 1.5 + Math.log2(l.packets + 1) * 0.6) + (mine ? 1 : 0);
+      const color = LINK_COLORS[l.health] || LINK_COLORS.weak;
+      ctx.globalAlpha = hasFocus ? (mine ? 1 : 0.18) : 0.85;
+      ctx.setLineDash([]);
+      ctx.lineWidth = w + 2.5; ctx.strokeStyle = t.halo;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.setLineDash(l.health === "weak" ? [5, 6] : []);
+      ctx.lineWidth = w; ctx.strokeStyle = color;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.setLineDash([]);
+      if (!(l.a_to_b && l.b_to_a) && Math.hypot(x2 - x1, y2 - y1) > 60) {
+        // Heard one way only: an arrowhead part-way along, pointing at the station that heard.
+        const [fx, fy, tx, ty] = l.a_to_b ? [x1, y1, x2, y2] : [x2, y2, x1, y1];
+        const ang = Math.atan2(ty - fy, tx - fx), mx = fx + (tx - fx) * 0.6, my = fy + (ty - fy) * 0.6, r = 5 + w;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(mx + Math.cos(ang) * r, my + Math.sin(ang) * r);
+        ctx.lineTo(mx + Math.cos(ang + 2.5) * r, my + Math.sin(ang + 2.5) * r);
+        ctx.lineTo(mx + Math.cos(ang - 2.5) * r, my + Math.sin(ang - 2.5) * r);
+        ctx.closePath(); ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
   }
 
   // "Who hears me": lines from this station to each relay that passed its packets on.
