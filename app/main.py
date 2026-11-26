@@ -9,6 +9,7 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from app.api.routes import router, tiles_router, ws_router
+from app.api.v1 import router as v1_router
 from app.core.config import Settings, get_settings
 from app.core.db import make_engine, make_sessionmaker
 from app.models import Base
@@ -64,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="APRS Web Client", lifespan=lifespan)
     app.include_router(router)
+    app.include_router(v1_router)
     app.include_router(tiles_router)
     app.include_router(ws_router)
     app.mount("/", AppFiles(directory=STATIC_DIR, html=True), name="static")

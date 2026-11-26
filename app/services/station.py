@@ -79,6 +79,7 @@ class AprsStation:
         # Recently heard (source, info) -> (monotonic time, tnc id): the same
         # packet heard by two TNCs is processed once.
         self._recent_rx: dict[tuple[str, str], tuple[float, str]] = {}
+        self._rx_lock = asyncio.Lock()
         self._sched_task: asyncio.Task[None] | None = None
         self._config_lock = asyncio.Lock()
         self._next_beacon: datetime | None = None
@@ -392,32 +393,36 @@ class AprsStation:
         """One received APRS packet from any connection (KISS or APRS-IS)."""
         now = utcnow()
         pkt = aprs.parse(source, dest, path, info)
-        dup_of = self._is_cross_tnc_duplicate(pkt, tnc_id)
         events: list[tuple[str, dict[str, Any]]] = []
         acks: list[tuple[str, str]] = []
         queries: list[tuple[str, str, bool]] = []
-        self._auto_replies = []
-        async with self.sm() as s:
-            row = Packet(
-                ts=now,
-                direction="rx",
-                source=pkt.source[:16],
-                dest=pkt.dest[:16],
-                path=",".join(pkt.path)[:128],
-                info=pkt.info,
-                ptype=pkt.type,
-                error=(pkt.error or None) and pkt.error[:255],
-                tnc=self._tnc_name(tnc_id)[:32],
-                via=tnc_id,
-                duplicate=dup_of is not None,
-            )
-            s.add(row)
-            if dup_of is None:  # logged either way, but only acted on once
-                await self._apply(s, pkt, now, events, acks, queries, tnc_id)
-            else:
-                await self._note_also_heard(s, pkt, now, tnc_id, events)
-            await s.commit()
-            events.insert(0, ("packet", dump(schemas.PacketOut, row)))
+        # One packet at a time. Two connections can deliver the same packet within a millisecond;
+        # handled side by side, the second would look for a station the first has not saved yet.
+        async with self._rx_lock:
+            self._auto_replies = []
+            dup_of = self._is_cross_tnc_duplicate(pkt, tnc_id)
+            async with self.sm() as s:
+                row = Packet(
+                    ts=now,
+                    direction="rx",
+                    source=pkt.source[:16],
+                    dest=pkt.dest[:16],
+                    path=",".join(pkt.path)[:128],
+                    info=pkt.info,
+                    ptype=pkt.type,
+                    error=(pkt.error or None) and pkt.error[:255],
+                    tnc=self._tnc_name(tnc_id)[:32],
+                    via=tnc_id,
+                    duplicate=dup_of is not None,
+                )
+                s.add(row)
+                if dup_of is None:  # logged either way, but only acted on once
+                    await self._apply(s, pkt, now, events, acks, queries, tnc_id)
+                else:
+                    await self._note_also_heard(s, pkt, now, tnc_id, events)
+                await s.commit()
+                events.insert(0, ("packet", dump(schemas.PacketOut, row)))
+            auto_replies = list(self._auto_replies)  # ours; the next packet starts a new list
         for event, data in events:
             await self.hub.broadcast(event, data)
         for to, msgno in acks:
@@ -425,7 +430,7 @@ class AprsStation:
                 await self._reply(aprs.encode_ack(to, msgno), tnc_id)
             except (TncNotConnected, TxDisabled) as exc:
                 log.warning("Could not ack %s:%s: %s", to, msgno, exc)
-        for to, text in self._auto_replies:
+        for to, text in auto_replies:
             await self._send_oneshot(to, text, tnc_id)
         heard = f"{pkt.source}>{pkt.dest}" + (f",{','.join(pkt.path)}" if pkt.path else "")
         for who, query, directed in queries:

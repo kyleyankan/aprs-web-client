@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     tile_custom_attribution: str = ""
     tile_custom_maxzoom: int = 17
 
+    # The read-only API for other programs, /api/v1. Empty key = no key needed.
+    api_key: str = ""
+    # Web pages on other sites that may read /api/v1 from a browser: origins separated by
+    # commas (https://dash.example.org), or * for any. Empty = none.
+    api_cors_origins: str = ""
+
     map_default_lat: float = 39.8
     map_default_lon: float = -98.6
     map_default_zoom: float = 4.0

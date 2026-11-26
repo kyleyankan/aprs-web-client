@@ -25,6 +25,7 @@ Once the containers are built and your map tiles are saved, it works with no int
 - **Several connections at once**: any number of TNCs plus APRS-IS, with a filter to view each
   separately and a choice of which one to transmit on.
 - **Phone layout**, a light and dark theme, and browser notifications.
+- **A read-only API** for dashboards, displays and scripts.
 
 The [user guide](docs/user-guide.md) covers each page.
 
@@ -96,6 +97,8 @@ a real TNC on the same port.
 | [Configuration](docs/configuration.md) | `.env` settings, the Settings page, connections, APRS-IS |
 | [Offline maps](docs/offline-maps.md) | Saving map tiles, sources, your own tiles |
 | [Running it on a server](docs/server-deployment.md) | Data folders, updating, backups, keeping it private |
+| [API](docs/api.md) | The read-only API for other programs: stations, objects, messages, bulletins, packets |
+| [API handoff](docs/api-handoff.md) | A briefing for whoever builds the next tool on that API: sample answers, recipes, pitfalls |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems and how to check them |
 | [Development](docs/development.md) | Code layout, tests, migrations |
 

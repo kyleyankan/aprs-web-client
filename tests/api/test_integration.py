@@ -1225,3 +1225,112 @@ async def test_stats_lists_misconfigured_stations(
     kinds = sorted(p.split(":")[0] for p in nocall["problems"])
     assert kinds == ["impossible weather readings", "placeholder callsign"]
     assert "position is 0°, 0°" in mis["W2NUL"]["problems"][0]
+
+
+async def test_v1_api_lists_what_was_heard(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    client, stub, station = env
+    await client.put(
+        "/api/config",
+        json=(await client.get("/api/config")).json() | {"beacon_lat": 49.05, "beacon_lon": -72.03},
+    )
+    await stub.send("W1AW", "=4903.50N/07201.75W-Home")
+    await stub.send("W1AW", ";EVENT    *092345z4904.00N/07202.00Wc Net tonight")
+    await stub.send("W1AW", ";GONE     _092345z4904.00N/07202.00Wc")
+    await stub.send("FAR1", "=3000.00N/09000.00W-Far away")
+    await stub.send("W1AW", ":BLN1     :Field day Saturday")
+    await stub.send("W1AW", ":BLNQ     :Net every Tuesday")
+    await stub.send("W1AW", ":BLN2WX   :Spotters activated")
+    await stub.send("W1AW", f":{station.mycall:<9}:hello there{{01")
+    await stub.send("W2ABC", ":W3XYZ    :between two others{07")
+
+    async def heard() -> bool:
+        d = (await client.get("/api/v1")).json()["counts"]
+        return (d["stations"], d["objects"], d["bulletins"], d["messages"]) == (2, 2, 3, 2)
+
+    await eventually(heard)
+    top = (await client.get("/api/v1")).json()
+    assert (
+        top["api_version"] == "1.0" and top["callsign"] == station.mycall and "stations" in top["endpoints"]
+    )
+
+    st = (await client.get("/api/v1/stations")).json()
+    assert st["count"] == 2 and {i["name"] for i in st["items"]} == {"W1AW", "FAR1"}
+    assert "id" not in st["items"][0] and "distance_km" in st["items"][0]
+    assert st["items"][0]["last_heard"].endswith("+00:00") and st["generated"].endswith("+00:00")
+    near = (await client.get("/api/v1/stations?km=50&sort=distance")).json()
+    assert [i["name"] for i in near["items"]] == ["W1AW"] and near["items"][0]["distance_km"] < 5
+    assert (await client.get("/api/v1/stations?near=30,-90&km=10")).json()["items"][0]["name"] == "FAR1"
+    assert (await client.get("/api/v1/stations?bbox=-73,48,-71,50")).json()["count"] == 1
+    assert (await client.get("/api/v1/stations?q=far")).json()["count"] == 1
+    assert (await client.get("/api/v1/stations?since=2099-01-01T00:00:00Z")).json()["count"] == 0
+    stamp = st["generated"]  # a time from the API can be sent straight back, "+" and all
+    assert "+" in stamp and (await client.get(f"/api/v1/stations?since={stamp}")).json()["count"] == 0
+    assert (await client.get("/api/v1/stations", params={"since": "2000-01-01T00:00:00+00:00"})).json()[
+        "count"
+    ] == 2
+    assert (await client.get("/api/v1/stations?since=10m&limit=1")).json() | {"generated": 0, "items": 0} == {
+        "generated": 0, "count": 1, "total": 2, "items": 0,
+    }  # fmt: skip
+    geo = (await client.get("/api/v1/stations?format=geojson")).json()
+    assert geo["type"] == "FeatureCollection" and len(geo["features"]) == 2
+    assert geo["features"][0]["geometry"]["type"] == "Point" and "name" in geo["features"][0]["properties"]
+
+    obj = (await client.get("/api/v1/objects")).json()
+    assert [i["name"] for i in obj["items"]] == ["EVENT"]  # the killed one is left out
+    assert obj["items"][0]["source"] == "W1AW" and obj["items"][0]["kind"] == "object"
+    assert (await client.get("/api/v1/objects?include_killed=true")).json()["count"] == 2
+    assert (await client.get("/api/v1/objects?source=nobody")).json()["count"] == 0
+
+    one = (await client.get("/api/v1/stations/w1aw?track=1h")).json()
+    assert one["name"] == "W1AW" and len(one["track"]) == 1
+    assert (await client.get("/api/v1/stations/NOBODY")).status_code == 404
+
+    msgs = (await client.get("/api/v1/messages")).json()
+    assert {(m["direction"], m["from"], m["to"]) for m in msgs["items"]} == {
+        ("in", "W1AW", station.mycall), ("overheard", "W2ABC", "W3XYZ"),
+    }  # fmt: skip
+    assert (await client.get("/api/v1/messages?direction=overheard")).json()["count"] == 1
+    assert (await client.get("/api/v1/messages?call=w3xyz")).json()["items"][0][
+        "text"
+    ] == "between two others"
+    assert (await client.get("/api/v1/messages?q=HELLO")).json()["count"] == 1
+
+    bl = (await client.get("/api/v1/bulletins")).json()
+    assert {(b["kind"], b["id"]) for b in bl["items"]} == {
+        ("bulletin", "BLN1"), ("announcement", "BLNQ"), ("group", "BLN2WX"),
+    }  # fmt: skip
+    assert (await client.get("/api/v1/bulletins?kind=group")).json()["items"][0]["group"] == "WX"
+    assert (await client.get("/api/v1/bulletins?group=wx")).json()["count"] == 1
+
+    pk = (await client.get("/api/v1/packets?source=FAR1")).json()
+    assert pk["count"] == 1 and pk["items"][0]["raw"] == "FAR1>APRS,WIDE1-1*:=3000.00N/09000.00W-Far away"
+    text = await client.get("/api/v1/packets?format=text&type=bulletin")
+    assert text.headers["content-type"].startswith("text/plain") and len(text.text.splitlines()) == 3
+
+    for bad in ("stations?since=yesterday", "stations?near=here", "stations?limit=0", "stations?sort=best"):
+        assert (await client.get(f"/api/v1/{bad}")).status_code == 422, bad
+    # Read-only: nothing under /api/v1 accepts a change.
+    for method in ("post", "put", "delete"):
+        assert (await getattr(client, method)("/api/v1/stations")).status_code == 405
+
+
+async def test_v1_api_key_and_cross_origin(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    client, _, station = env
+    assert (
+        "access-control-allow-origin"
+        not in (await client.get("/api/v1", headers={"Origin": "https://dash.example.org"})).headers
+    )
+    station.settings.api_cors_origins = "https://dash.example.org"
+    r = await client.get("/api/v1", headers={"Origin": "https://dash.example.org"})
+    assert r.headers["access-control-allow-origin"] == "https://dash.example.org"
+    assert (
+        "access-control-allow-origin"
+        not in (await client.get("/api/v1", headers={"Origin": "https://other.example.org"})).headers
+    )
+
+    station.settings.api_key = "s3cret"
+    assert (await client.get("/api/v1/stations")).status_code == 401
+    assert (await client.get("/api/v1/stations?key=wrong")).status_code == 401
+    assert (await client.get("/api/v1/stations?key=s3cret")).status_code == 200
+    assert (await client.get("/api/v1/stations", headers={"X-API-Key": "s3cret"})).status_code == 200
+    assert (await client.get("/api/status")).status_code == 200  # the web page's own API is separate

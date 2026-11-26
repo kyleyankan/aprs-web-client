@@ -110,6 +110,13 @@ Copy `.env.example` to `.env`. Never commit `.env`; it holds your database passw
 | `TILE_CUSTOM_URL` | empty | A tile source you are licensed to download from, as `https://…/{z}/{x}/{y}.png`. |
 | `TILE_CUSTOM_NAME`, `TILE_CUSTOM_ATTRIBUTION`, `TILE_CUSTOM_MAXZOOM` | | Its label, credit line and deepest zoom. |
 
+### API for other programs
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `API_KEY` | empty | If set, every `/api/v1` request must carry it. See [API](api.md#who-can-read-it). |
+| `API_CORS_ORIGINS` | empty | Other sites whose pages may read `/api/v1` from a browser: origins separated by commas, or `*`. |
+
 ### Containers
 
 | Setting | Default | Meaning |

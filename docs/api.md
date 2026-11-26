@@ -1,0 +1,222 @@
+# API
+
+The app has a read-only API for other programs: dashboards, displays, scripts, home automation.
+It lists everything the station has heard. Nothing in it changes anything or transmits.
+
+If you are building a tool on it, start with the [API handoff](api-handoff.md): what the answers
+look like, recipes, and the mistakes that are easy to make. This page is the reference.
+
+It lives under `/api/v1`. Those addresses and field names are meant to stay as they are. The other
+`/api/...` addresses are what the web page itself uses; they change with the page, and some of them
+transmit, so don't build on them.
+
+Every answer is JSON unless noted. A running instance also has an interactive version of this page
+at `/docs`; that page loads its viewer from the internet, so it needs a connection.
+
+## Quick start
+
+```bash
+curl http://localhost:8000/api/v1
+```
+
+```bash
+curl "http://localhost:8000/api/v1/stations?since=1h&km=25&sort=distance"
+```
+
+Use your server's address in place of `localhost:8000`.
+
+## What it answers
+
+| Address | Gives |
+|---|---|
+| `GET /api/v1` | Your callsign, connections, counts and the list of addresses |
+| `GET /api/v1/stations` | Stations heard |
+| `GET /api/v1/objects` | Objects and items heard |
+| `GET /api/v1/stations/{name}` | One station, object or item |
+| `GET /api/v1/messages` | Messages heard |
+| `GET /api/v1/bulletins` | Bulletins, announcements and group bulletins heard |
+| `GET /api/v1/packets` | The raw packets |
+
+## Lists
+
+Every list answers in the same shape, newest first:
+
+```json
+{
+  "generated": "2026-11-25T18:04:11.482913+00:00",
+  "count": 2,
+  "total": 14,
+  "items": [ ... ]
+}
+```
+
+`count` is how many items are in this answer and `total` how many matched before `limit` cut the
+list. Times are UTC in ISO 8601 form.
+
+These options work on every list:
+
+| Option | Meaning |
+|---|---|
+| `since` | Only what was heard since then. An age (`30m`, `6h`, `2d`, `90s`) or an ISO time (`2026-11-25T14:00:00Z`). |
+| `limit` | Most items to return, 1 to 5000. The default is 500, or 200 for packets. |
+| `via` | Only what was heard on these connections: their ids, separated by commas (`tnc1,is1`). `/api/v1` lists the ids. |
+
+## Stations and objects
+
+`/api/v1/stations` lists stations. `/api/v1/objects` lists objects and items, and leaves out killed
+ones unless you ask for them. Both take:
+
+| Option | Meaning |
+|---|---|
+| `near` | Measure distance from this `lat,lon`. Without it, distance is from your station's own position. |
+| `km` | Only those within this many kilometres |
+| `bbox` | Only those inside `west,south,east,north` |
+| `q` | Name contains this text |
+| `sort` | `recent` (the default), `name` or `distance` |
+| `format` | `json` (the default) or `geojson` |
+| `include_own` | `true` to include your own station, or the objects you send |
+
+Stations only: `has=position`, `has=weather` or `has=telemetry`.
+
+Objects only: `source` (only from this sending station), `kind=object` or `kind=item`, and
+`include_killed=true`.
+
+Each item:
+
+| Field | Meaning |
+|---|---|
+| `name` | Callsign, or the object's name |
+| `kind` | `station`, `object` or `item` |
+| `source` | Who sent it. For a station this is itself; for an object, the station that announced it. |
+| `lat`, `lon` | Position in decimal degrees, or `null` if none was heard |
+| `distance_km` | Distance from `near`, or from your station. Left out when there is nothing to measure from. |
+| `symbol_table`, `symbol_code` | The APRS symbol |
+| `course`, `speed_knots`, `altitude_ft` | Motion, when reported |
+| `comment`, `status` | The comment text and the last status report |
+| `device` | The radio or software, when it can be told |
+| `weather`, `telemetry` | The latest report, or `null` |
+| `area` | A shape the object carries (area, weather polygon or storm radii), or `null` |
+| `path` | The path its last packet came by |
+| `heard_on` | Each connection that heard it, and when |
+| `alive` | `false` once an object has been killed |
+| `local` | `true` for your own station and objects |
+| `packet_count`, `first_heard`, `last_heard` | How often and when |
+
+With `format=geojson` the answer is a GeoJSON FeatureCollection of points, with the same fields as
+each feature's properties. Stations with no position are left out.
+
+```bash
+curl "http://localhost:8000/api/v1/objects?since=2h&format=geojson"
+```
+
+### One station
+
+`/api/v1/stations/{name}` gives the same fields for one station, object or item. The name is not
+case-sensitive. Add `track=6h` to also get where it has been:
+
+```json
+"track": [ { "ts": "2026-11-25T17:41:02+00:00", "lat": 40.0021, "lon": -75.0103 } ]
+```
+
+A name that has not been heard answers 404.
+
+## Messages
+
+`/api/v1/messages` lists messages, newest first.
+
+| Option | Meaning |
+|---|---|
+| `direction` | `heard` (the default: to you, and overheard between others), `in`, `overheard`, `out` (sent by you) or `all` |
+| `call` | Sent by or addressed to this callsign |
+| `q` | Text contains this |
+
+Each item has `ts`, `direction` (`in`, `overheard` or `out`), `from`, `to`, `text`, `msgno`,
+`status` and `via`.
+
+## Bulletins
+
+`/api/v1/bulletins` lists what has been heard, most recently heard first.
+
+| Option | Meaning |
+|---|---|
+| `kind` | `bulletin` (BLN0–9), `announcement` (BLNA–Z) or `group` |
+| `group` | Only this bulletin group, such as `WX` |
+| `source` | Only from this station |
+| `include_own` | `true` to include bulletins you send |
+
+Each item has `kind`, `id` (such as `BLN2WX`), `line`, `group`, `from`, `text`, `first_heard`,
+`last_heard`, `heard_count`, `own` and `via`. A station that sends the same line again replaces its
+text, so each line appears once.
+
+## Packets
+
+`/api/v1/packets` lists the raw packets, newest first.
+
+| Option | Meaning |
+|---|---|
+| `source` | Only from this callsign |
+| `type` | Only this type: `position`, `object`, `item`, `message`, `bulletin`, `weather`, `telemetry`, `status` and so on |
+| `direction` | `rx` (heard, the default), `tx` (sent by you) or `all` |
+| `duplicates` | `true` to include the copies heard on a second connection |
+| `format` | `json` (the default) or `text` |
+
+Each item has `ts`, `direction`, `source`, `dest`, `path`, `info`, `type`, `error`, `via` and `raw`,
+the packet as one line.
+
+`format=text` answers plain text, one packet per line, the form most APRS tools read:
+
+```bash
+curl "http://localhost:8000/api/v1/packets?since=10m&format=text"
+```
+
+The packet log is kept for 7 days by default (`PACKET_RETENTION_DAYS`).
+
+## Who can read it
+
+By default the API is as open as the web page: anyone who can reach the app can read it, including
+your messages. Keep the app on your own network, as described in
+[Running it on a server](server-deployment.md#keeping-it-private).
+
+**A key.** Set `API_KEY` in `.env` and every `/api/v1` request must carry it, as a header or in the
+address:
+
+```bash
+curl -H "X-API-Key: your-key" http://localhost:8000/api/v1/stations
+```
+
+```bash
+curl "http://localhost:8000/api/v1/stations?key=your-key"
+```
+
+Without it the answer is 401. The key protects only `/api/v1`. The web page and its own API stay
+open, so the key does not make the app safe to put on the internet.
+
+**Web pages on other sites.** A browser will not let a page from another site read this API unless
+you allow that site. Set `API_CORS_ORIGINS` to the sites that may, separated by commas, or `*` for
+any:
+
+```
+API_CORS_ORIGINS=https://dash.example.org
+```
+
+Programs that are not browsers (curl, scripts, microcontrollers) are not affected by this setting.
+
+Restart the app after changing either setting:
+
+```bash
+docker compose up -d
+```
+
+## Errors
+
+| Code | Meaning |
+|---|---|
+| 401 | A key is set and the request did not carry it |
+| 404 | That station has not been heard |
+| 405 | You tried to change something; the API is read-only |
+| 422 | An option has a value it can't use. The answer says which. |
+
+## Live updates
+
+The API is for asking. For a stream of events as they happen, the web page uses a WebSocket at
+`/ws`; it is not part of the versioned API and can change.
