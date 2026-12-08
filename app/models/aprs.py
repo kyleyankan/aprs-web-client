@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from app.core.db import UTCDateTime, utcnow
@@ -205,3 +205,46 @@ class Alert(Base):
     station: Mapped[str] = mapped_column(String(16))
     text: Mapped[str] = mapped_column(String(255))
     read: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class HeardStation(Base):
+    """One transmitter as one radio knows it, for one calendar month: how often the radio heard
+    it, and how often it is known to have transmitted without being heard (app/services/heard.py)."""
+
+    __tablename__ = "heard_stations"
+    __table_args__ = (UniqueConstraint("conn", "month", "call", name="uq_heard_stations"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conn: Mapped[str] = mapped_column(String(32))  # connection id of the radio
+    month: Mapped[int] = mapped_column(Integer)  # year * 12 + (month - 1), UTC
+    call: Mapped[str] = mapped_column(String(16))
+    direct: Mapped[int] = mapped_column(Integer, default=0)  # its own packets, heard straight from it
+    relayed: Mapped[int] = mapped_column(Integer, default=0)  # other stations' packets heard from it
+    missed: Mapped[int] = mapped_column(Integer, default=0)  # it transmitted; this radio did not hear
+    first_heard: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_heard: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_missed: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    # Where it was at the latest of those packets, and the furthest it was heard from.
+    lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    far_km: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # The furthest it was when one of its own packets reached this radio by way of a digipeater.
+    relay_far_km: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class HeardCell(Base):
+    """The same counts by place: one square of the map (0.01 degrees, about 1 km), one radio,
+    one calendar month.  ``lat_i`` and ``lon_i`` count squares from 90 S and 180 W."""
+
+    __tablename__ = "heard_cells"
+    __table_args__ = (UniqueConstraint("conn", "month", "lat_i", "lon_i", name="uq_heard_cells"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conn: Mapped[str] = mapped_column(String(32))
+    month: Mapped[int] = mapped_column(Integer)
+    lat_i: Mapped[int] = mapped_column(Integer)
+    lon_i: Mapped[int] = mapped_column(Integer)
+    heard: Mapped[int] = mapped_column(Integer, default=0)
+    missed: Mapped[int] = mapped_column(Integer, default=0)
+    last_heard: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_call: Mapped[str | None] = mapped_column(String(16), nullable=True)  # who was heard there last

@@ -95,8 +95,10 @@ class KissTncClient:
                 self.frames_in += 1
                 try:
                     await self._on_frame(frame)
-                except Exception:
-                    log.exception("Error handling received frame")
+                except Exception as exc:
+                    text = " ".join(str(exc).split())[:300]
+                    log.error("Could not handle a received frame (%s): %s", exc.__class__.__name__, text)
+                    log.debug("Traceback for the frame above", exc_info=True)
 
     async def _safe_status(self, up: bool) -> None:
         try:

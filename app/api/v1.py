@@ -8,6 +8,7 @@
     GET /api/v1/bulletins       bulletins, announcements and group bulletins heard
     GET /api/v1/links           which stations reached each other by radio, and how well
     GET /api/v1/packets         the raw packets, newest first
+    GET /api/v1/heard/heatmap.png  where a radio hears from, as a picture
 
 Nothing here changes anything or transmits. The addresses and field names under /api/v1
 are meant to stay as they are; the unversioned /api/... addresses belong to the web page
@@ -26,11 +27,13 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import schemas
-from app.api.deps import get_session, get_station
-from app.core.db import utcnow
+from app.api.deps import get_session, get_station, get_tiles
+from app.core.db import utcnow, via_is
 from app.models import Bulletin, Message, Packet, Station, TrackPoint
+from app.services import heatmap
 from app.services.packet_info import haversine_km
 from app.services.station import AprsStation, dump
+from app.services.tilecache import TileManager
 
 API_VERSION = "1.0"
 MAX_LIMIT = 5000
@@ -39,14 +42,28 @@ _SINCE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([smhd])$")
 _SINCE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
+def require_key(request: Request, key: str | None = None) -> None:
+    """Refuse the request unless it carries API_KEY, when one is set: in the X-API-Key header,
+    as ?key=, or as a bearer token (which is how Prometheus sends one)."""
+    wanted = request.app.state.station.settings.api_key.strip()
+    if not wanted:
+        return
+    given = request.headers.get("x-api-key") or key or ""
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if not given and scheme.lower() == "bearer":
+        given = token.strip()
+    if not secrets.compare_digest(given.encode(), wanted.encode()):
+        raise HTTPException(
+            401,
+            "this needs the API key: send it as the X-API-Key header, as ?key=, or as a bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 def _guard(request: Request, response: Response, key: Annotated[str | None, Query()] = None) -> None:
     """Optional key (API_KEY) and optional cross-origin access (API_CORS_ORIGINS) for /api/v1."""
     settings = request.app.state.station.settings
-    wanted = settings.api_key.strip()
-    if wanted:
-        given = request.headers.get("x-api-key") or key or ""
-        if not secrets.compare_digest(given.encode(), wanted.encode()):
-            raise HTTPException(401, "this API needs its key: send it as the X-API-Key header or ?key=")
+    require_key(request, key)
     allowed = [o.strip() for o in settings.api_cors_origins.split(",") if o.strip()]
     origin = request.headers.get("origin")
     if origin and ("*" in allowed or origin in allowed):
@@ -58,6 +75,7 @@ router = APIRouter(prefix="/api/v1", tags=["v1"], dependencies=[Depends(_guard)]
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 StationDep = Annotated[AprsStation, Depends(get_station)]
+TilesDep = Annotated[TileManager, Depends(get_tiles)]
 Limit = Annotated[int, Query(ge=1, le=MAX_LIMIT, description=f"most items to return (1 to {MAX_LIMIT})")]
 Since = Annotated[
     str | None,
@@ -96,6 +114,12 @@ def _pair(value: str, name: str, count: int) -> list[float]:
 
 def _ids(via: str | None) -> list[str]:
     return [v.strip() for v in (via or "").split(",") if v.strip()]
+
+
+def _heard_on(column: Any, via: str | None) -> Any | None:
+    """A condition for "heard on one of these connections", or None when no connection was named."""
+    ids = _ids(via)
+    return via_is(column, ids) if ids else None
 
 
 def _page(items: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
@@ -252,6 +276,7 @@ async def index(s: SessionDep, station: StationDep) -> dict[str, Any]:
             "bulletins": "/api/v1/bulletins",
             "links": "/api/v1/links",
             "packets": "/api/v1/packets",
+            "heat map of what a radio hears (PNG)": "/api/v1/heard/heatmap.png",
         },
         "documentation": "docs/api.md in the project; interactive at /docs",
     }
@@ -378,8 +403,10 @@ async def messages(
         query = query.where(or_(func.upper(Message.source) == c, func.upper(Message.addressee) == c))
     if q:
         query = query.where(func.upper(Message.text).contains(q.strip().upper()))
+    heard_on = _heard_on(Message.via, via)
+    if heard_on is not None:
+        query = query.where(heard_on)
     rows = list((await s.execute(query.order_by(Message.ts.desc()).limit(MAX_LIMIT))).scalars())
-    ids = set(_ids(via))
     names = {"in": "in", "ovh": "overheard", "out": "out"}
     items = [
         {
@@ -393,7 +420,6 @@ async def messages(
             "via": m.via,
         }
         for m in rows
-        if not ids or ids & set(_ids(m.via))
     ]
     return _page(items[:limit], total=len(items))
 
@@ -426,12 +452,14 @@ async def bulletins(
         query = query.where(func.upper(Bulletin.group) == group.strip().upper())
     if source:
         query = query.where(func.upper(Bulletin.source) == source.strip().upper())
+    heard_on = _heard_on(Bulletin.via, via)
+    if heard_on is not None:
+        query = query.where(heard_on)
     rows = list((await s.execute(query.order_by(Bulletin.last_heard.desc()).limit(MAX_LIMIT))).scalars())
-    ids = set(_ids(via))
     items = []
     for b in rows:
         what = "group" if b.group else "bulletin" if b.bln_id.isdigit() else "announcement"
-        if (kind and what != kind) or (ids and not ids & set(_ids(b.via))):
+        if kind and what != kind:
             continue
         items.append(
             {
@@ -496,9 +524,10 @@ async def packets(
         query = query.where(Packet.ptype == type.strip().lower())
     if not duplicates:
         query = query.where(Packet.duplicate.is_(False))
-    rows = list((await s.execute(query.order_by(Packet.id.desc()).limit(MAX_LIMIT))).scalars())
-    ids = set(_ids(via))
-    kept = [p for p in rows if not ids or ids & set(_ids(p.via))][:limit]
+    heard_on = _heard_on(Packet.via, via)
+    if heard_on is not None:
+        query = query.where(heard_on)
+    kept = list((await s.execute(query.order_by(Packet.id.desc()).limit(limit))).scalars())
     if format == "text":
         lines = [f"{p.source}>{p.dest}{',' + p.path if p.path else ''}:{p.info}" for p in kept]
         return Response("\n".join(lines) + ("\n" if lines else ""), media_type="text/plain; charset=utf-8")
@@ -518,3 +547,91 @@ async def packets(
         for p in kept
     ]
     return _page(items)
+
+
+Side = Annotated[int, Query(ge=heatmap.MIN_SIZE, le=heatmap.MAX_SIZE, description="pixels")]
+
+
+@router.get(
+    "/heard/heatmap.png",
+    response_class=Response,
+    responses={200: {"content": {"image/png": {}}, "description": "the heat map, as a PNG picture"}},
+)
+async def heard_heatmap(
+    s: SessionDep,
+    station: StationDep,
+    tiles: TilesDep,
+    conn: Annotated[
+        str | None, Query(max_length=16, description="which radio: a connection id (default: the first)")
+    ] = None,
+    width: Side = heatmap.DEFAULT_SIZE[0],
+    height: Side = heatmap.DEFAULT_SIZE[1],
+    bbox: Annotated[str | None, Query(description="show this area: west,south,east,north")] = None,
+    center: Annotated[str | None, Query(description="or put this in the middle: lat,lon")] = None,
+    zoom: Annotated[
+        int | None, Query(ge=1, le=16, description="map zoom to go with center (default 10)")
+    ] = None,
+    months: Annotated[
+        int, Query(ge=0, le=600, description="how far back, in calendar months; 0 = everything kept")
+    ] = 0,
+    layer: Annotated[
+        str | None,
+        Query(
+            alias="map",
+            max_length=32,
+            description="map underneath: a layer id, or none for a clear background",
+        ),
+    ] = None,
+    theme: Annotated[str, Query(pattern="^(dark|light)$", description="dark (default) or light")] = "dark",
+    legend: Annotated[bool, Query(description="draw the scale and the map's credit")] = True,
+    home: Annotated[bool, Query(description="mark your own station")] = True,
+) -> Response:
+    """Everywhere one radio has heard from, as a picture: the map page's Heat map view.
+
+    With no bbox or center it shows everything the radio has heard, with your own position."""
+    radios = [t for t in station.cfg.tncs if t.kind == "kiss"]
+    radio = next((t for t in radios if conn is None or t.id == conn), None)
+    if radio is None:
+        raise HTTPException(
+            404, "no radio connection with that id" if radios else "this station has no radio"
+        )
+    known = [str(lay["id"]) for lay in await tiles.layers()]
+    if layer is None:
+        layer = known[0] if known else "none"
+    if layer != "none" and layer not in known:
+        raise HTTPException(422, f"map: one of {', '.join([*known, 'none'])}")
+    area: tuple[float, float, float, float] | None = None
+    if bbox is not None:
+        west, south, east, north = _pair(bbox, "bbox", 4)
+        if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+            raise HTTPException(
+                422, "bbox: west,south,east,north, with west less than east and south less than north"
+            )
+        area = (west, south, east, north)
+    centre: tuple[float, float] | None = None
+    if center is not None:
+        lat, lon = _pair(center, "center", 2)
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise HTTPException(422, "center: lat,lon")
+        centre = (lat, lon)
+    png = await heatmap.picture(
+        s,
+        tiles,
+        conn=radio.id,
+        name=radio.name,
+        range_km=radio.range_km,
+        me=station.location(),
+        mycall=station.mycall,
+        now=utcnow(),
+        width=width,
+        height=height,
+        area=area,
+        centre=centre,
+        zoom=zoom,
+        months=months,
+        layer=None if layer == "none" else layer,
+        dark=theme == "dark",
+        legend=legend,
+        home=home,
+    )
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "max-age=120"})

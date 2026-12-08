@@ -27,14 +27,30 @@ Add as many as you need. A packet heard on more than one connection is handled o
 **KISS TNC:** a name, host, port and KISS channel (0 unless your TNC has several radio channels).
 Untick **Transmit** to make a connection receive-only.
 
+**Warn below** is the fewest packets an hour you expect that radio to hear at any time of day.
+Below it, the app warns that the radio has gone quiet. Left at 0, the radio is only compared with
+what it heard itself over the last week (see [When something needs a look](user-guide.md#when-something-needs-a-look)).
+
+**Band** and **Believable range** are used by the record of what each radio hears (see
+[Where your radio hears from](user-guide.md#where-your-radio-hears-from)).
+
+- **Band:** what the radio receives, **Packet** (AX.25, such as 1200 baud on VHF) or **LoRa**. A
+  packet reported by an iGate counts as missed only for a radio on the band it was sent on.
+  **Auto** means LoRa if the connection's name contains "LoRa", otherwise Packet.
+- **Believable range:** the furthest this radio can plausibly hear, 93 miles (150 km) unless you
+  change it. A station heard from further away was most likely relayed by something that left no
+  mark, so it is set aside, and packets sent from beyond the range are not counted as missed.
+  Changing it re-sorts what is already counted; nothing is lost.
+
 **APRS-IS:** the internet side of APRS.
 
 - **Host:** `rotate.aprs2.net` picks a server anywhere; `noam.aprs2.net`, `euro.aprs2.net`,
   `asia.aprs2.net`, `soam.aprs2.net` and `aunz.aprs2.net` pick one in a region.
 - **Passcode:** `-1` receives only. To send, enter the APRS-IS passcode for your callsign. The app
   never shows it in its status feed.
-- **Filter:** leave empty for everything within 50 km of your beacon position, type a number for a
-  different radius in km, or write a full server filter such as `r/40.1/-75.3/100 t/m`.
+- **Range, or filter:** leave empty for everything within 31 miles (50 km) of your beacon position,
+  type a number for a different radius, or write a full server filter such as
+  `r/40.1/-75.3/100 t/m`. A distance inside a filter is always km, whatever units you chose.
 
 Nothing is relayed between APRS-IS and RF. With **Transmit** on and a valid passcode, your own
 packets are also sent to APRS-IS.
@@ -64,10 +80,20 @@ Position, symbol, comment, interval (5 minutes to 24 hours) and path. Optional e
 ### Alerts
 
 - **Watch list:** callsigns or patterns (`W1AW`, `N0CALL-*`) to be told about when heard.
-- **Within X km:** alert when any new station appears inside that distance. 0 turns it off.
+- **Within a distance:** alert when any new station appears inside it. 0 turns it off.
 - **Emergency:** alert on Mic-E Emergency status.
 
 Alerts show under the bell in the header and as browser notifications if you allow them.
+A radio going quiet, and nobody repeating you, are reported the same way without any setting.
+
+### Units
+
+Miles or kilometres for every distance in the app, together with °F or °C, mph or km/h and inches
+or mm for weather. Miles are the starting choice. The same box is on the Weather page.
+
+The choice is kept in the browser, so each device can have its own. It changes what you see and
+type, nothing else: distances in Settings are still stored in whole km (100 miles is kept as
+161 km), and the `.env` file, the [API](api.md) and [`/metrics`](metrics.md) stay metric.
 
 ### Map clutter
 
@@ -96,6 +122,10 @@ Copy `.env.example` to `.env`. Never commit `.env`; it holds your database passw
 | `MESSAGE_RETRY_SECONDS` | `30` | First retry delay for an unacknowledged message; later retries wait longer. |
 | `MESSAGE_MAX_TRIES` | `5` | Attempts before a message is marked failed. |
 | `PACKET_RETENTION_DAYS` | `7` | How long the packet log, tracks and graphs are kept. |
+| `STATION_RETENTION_DAYS` | `30` | A station not heard for this many days is forgotten. `0` keeps them forever. |
+| `OBJECT_RETENTION_DAYS` | `7` | The same for objects and items. |
+| `OVERHEARD_RETENTION_DAYS` | `14` | How long messages between other stations, and other stations' bulletins, are kept. |
+| `HEARD_RETENTION_DAYS` | `0` | How long the counts of what each radio heard are kept. They are stored by month, so whole months are dropped. `0` keeps them forever. |
 | `AIRTIME_BAUD` | `1200` | Used to estimate airtime on the Stats page. |
 | `AIRTIME_TXDELAY_MS` | `300` | Key-up delay added to each packet in that estimate. |
 
@@ -114,7 +144,7 @@ Copy `.env.example` to `.env`. Never commit `.env`; it holds your database passw
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `API_KEY` | empty | If set, every `/api/v1` request must carry it. See [API](api.md#who-can-read-it). |
+| `API_KEY` | empty | If set, every `/api/v1` request must carry it, and so must Prometheus when it reads [`/metrics`](metrics.md). See [API](api.md#who-can-read-it). |
 | `API_CORS_ORIGINS` | empty | Other sites whose pages may read `/api/v1` from a browser: origins separated by commas, or `*`. |
 
 ### Containers

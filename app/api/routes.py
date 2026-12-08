@@ -1,9 +1,18 @@
 import asyncio
 import contextlib
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,7 +32,7 @@ from app.models import (
     TrackPoint,
     WeatherReport,
 )
-from app.services import aprs, links, stats
+from app.services import aprs, heard, links, stats
 from app.services.aprs import AprsError
 from app.services.packet_info import analyze, haversine_km, path_hops, used_digis
 from app.services.station import AprsStation, TxDisabled
@@ -49,10 +58,11 @@ def _tx_error(exc: Exception) -> HTTPException:
 
 
 @router.get("/status", response_model=schemas.StatusOut)
-async def status(station: StationDep) -> dict[str, object]:
+async def status(station: StationDep, request: Request) -> dict[str, object]:
     st = station.settings
     return {
         **station.status(),
+        "build": getattr(request.app.state, "build", ""),
         "map_default_lat": st.map_default_lat,
         "map_default_lon": st.map_default_lon,
         "map_default_zoom": st.map_default_zoom,
@@ -60,10 +70,10 @@ async def status(station: StationDep) -> dict[str, object]:
 
 
 @router.post("/tx", response_model=schemas.StatusOut)
-async def set_tx(body: schemas.TxSwitchIn, station: StationDep) -> dict[str, object]:
+async def set_tx(body: schemas.TxSwitchIn, station: StationDep, request: Request) -> dict[str, object]:
     """Operator transmit switch: ``{"enabled": false}`` stops all transmissions."""
     await station.set_tx_paused(not body.enabled)
-    return await status(station)
+    return await status(station, request)
 
 
 # -------------------------------------------------------------------- stats
@@ -78,18 +88,18 @@ async def get_stats(
     """Health and channel statistics for the Stats page, optionally limited
     to the packets of some connections."""
     now = utcnow()
-    q = select(Packet).where(Packet.ts >= now - timedelta(hours=hours)).order_by(Packet.ts).limit(200_000)
-    rows = list((await s.execute(q)).scalars())
     cfg, st = station.cfg, station.settings
-    rows, per_tnc, dup_count = _select_sources(rows, _ids(via))
-    data = stats.compute(
-        rows,
+    data = await stats.compute(
+        s,
         now,
         hours,
+        selected=_ids(via),
+        connections=[(t.id, t.kind) for t in cfg.tncs],
         baud=st.airtime_baud,
         txdelay_ms=st.airtime_txdelay_ms,
         me=(cfg.beacon_lat, cfg.beacon_lon),
     )
+    per_tnc = data.pop("per_connection")
     msg_counts = dict(
         (
             await s.execute(
@@ -114,7 +124,6 @@ async def get_stats(
         t["rx_packets"] = per_tnc.get(t["id"], 0)
     data |= {
         "tncs": tncs,
-        "duplicates_dropped": dup_count,
         "health": {
             "app_started": station.started_at.isoformat(),
             "tnc_connected": any(t["connected"] for t in tncs),
@@ -190,36 +199,70 @@ async def get_links(
     return await link_map(s, station, hours, via)
 
 
+@router.get("/heard")
+async def get_heard(
+    s: SessionDep,
+    station: StationDep,
+    conn: Annotated[str | None, Query(max_length=16, description="a radio connection id")] = None,
+    months: Annotated[int, Query(ge=0, le=600, description="calendar months back; 0 = all")] = 12,
+) -> dict[str, object]:
+    """What one radio has heard and missed: the Heard list on the Stats page."""
+    radios = [t for t in station.cfg.tncs if t.kind == "kiss"]
+    listing = [
+        {"id": t.id, "name": t.name, "band": t.radio_band, "range_km": t.range_km, "enabled": t.enabled}
+        for t in radios
+    ]
+    radio = next((t for t in radios if t.id == conn), None) if conn else (radios[0] if radios else None)
+    if radio is None:
+        if conn:
+            raise HTTPException(404, "No radio connection with that id")
+        return {"connections": listing, "conn": None}
+    data = await heard.summary(
+        s, conn=radio.id, months=months, now=utcnow(), me=station.location(), range_km=radio.range_km
+    )
+    until = data["tracked_until"]
+    behind = (utcnow() - datetime.fromisoformat(until)).total_seconds() if until else 0.0
+    return {
+        "connections": listing,
+        "name": radio.name,
+        "band": radio.radio_band,
+        "catching_up": behind > 900,
+    } | data
+
+
+@router.get("/heard/cells")
+async def get_heard_cells(
+    s: SessionDep,
+    station: StationDep,
+    conn: Annotated[str, Query(max_length=16)],
+    west: Annotated[float, Query(ge=-180, le=180)],
+    south: Annotated[float, Query(ge=-90, le=90)],
+    east: Annotated[float, Query(ge=-180, le=180)],
+    north: Annotated[float, Query(ge=-90, le=90)],
+    months: Annotated[int, Query(ge=0, le=600)] = 12,
+    step: Annotated[int, Query(description="squares merged to a side: 1, 2, 5, 10, 20, 50 or 100")] = 1,
+) -> dict[str, object]:
+    """Map squares for the Heard from layer: how much one radio heard, and missed, from each."""
+    radio = next((t for t in station.cfg.tncs if t.kind == "kiss" and t.id == conn), None)
+    if radio is None:
+        raise HTTPException(404, "No radio connection with that id")
+    if step not in heard.STEPS:
+        raise HTTPException(422, f"step must be one of {', '.join(map(str, heard.STEPS))}")
+    return await heard.cells(
+        s,
+        conn=radio.id,
+        months=months,
+        step=step,
+        bounds=(west, south, east, north),
+        now=utcnow(),
+        me=station.location(),
+        range_km=radio.range_km,
+    )
+
+
 def _ids(via: str | None) -> set[str] | None:
     ids = {v.strip() for v in (via or "").split(",") if v.strip()}
     return ids or None
-
-
-def _select_sources(rows: list[Packet], ids: set[str] | None) -> tuple[list[Packet], dict[str, int], int]:
-    """Keep the packets of the selected connections (all if ``ids`` is None)
-    and count a packet heard on several of them once. Returns (packets,
-    received-per-connection, duplicates dropped). ``rows`` must be time-ordered."""
-    per: dict[str, int] = {}
-    seen: dict[tuple[str, str], tuple[float, str]] = {}
-    out: list[Packet] = []
-    dups = 0
-    for p in rows:
-        sources = set((p.via or "").split(",")) - {""}
-        if ids is not None and not sources & ids:
-            continue
-        if p.direction != "rx":
-            out.append(p)
-            continue
-        src = p.via or "?"
-        per[src] = per.get(src, 0) + 1
-        key, t = (p.source, p.info), p.ts.timestamp()
-        first = seen.get(key)
-        if first is not None and t - first[0] < 30 and first[1] != src:
-            dups += 1
-            continue
-        seen[key] = (t, src)
-        out.append(p)
-    return out, per, dups
 
 
 # ------------------------------------------------------------------- config
@@ -273,10 +316,22 @@ async def beacon_now(station: StationDep, body: schemas.BeaconTestIn | None = No
 
 # ----------------------------------------------------------------- stations
 @router.get("/stations", response_model=list[schemas.StationOut])
-async def list_stations(s: SessionDep, hours: Annotated[float | None, Query(gt=0)] = None) -> list[Station]:
+async def list_stations(
+    s: SessionDep,
+    hours: Annotated[float | None, Query(gt=0)] = None,
+    call: Annotated[
+        str | None, Query(pattern=r"^[A-Za-z0-9]{1,9}$", description="callsign without SSID")
+    ] = None,
+) -> list[Station]:
+    """Stations, objects and items, newest first. With ``hours``, only those heard that
+    recently (your own station and objects are always included). With ``call``, only that
+    callsign under any SSID, which is how the page checks an addressee has ever been heard."""
     q = select(Station).order_by(Station.last_heard.desc())
     if hours is not None:
-        q = q.where(Station.last_heard >= utcnow() - timedelta(hours=hours))
+        q = q.where(or_(Station.last_heard >= utcnow() - timedelta(hours=hours), Station.local.is_(True)))
+    if call is not None:
+        base = call.upper()
+        q = q.where(Station.kind == "station", or_(Station.name == base, Station.name.like(f"{base}-%")))
     return list((await s.execute(q.limit(5000))).scalars())
 
 

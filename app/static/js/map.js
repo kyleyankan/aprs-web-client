@@ -37,6 +37,66 @@ export function maidenhead(lat, lon, chars = 6) {
 // Radio links between stations: how often and how recently each carried a packet.
 export const LINK_COLORS = { strong: "#1e9e4a", fair: "#d9a400", weak: "#8a8f98" };
 
+// Heard from layer: one hue, least to most, and an empty grey box for "sent from here, never
+// heard". More is darker on a light map and lighter on a dark one, and even the first step is
+// well clear of the map underneath.
+export const HEARD_RAMP = ["#e9b4ec", "#d684dc", "#bb50c3", "#93239d", "#5c0a63"];
+export const HEARD_RAMP_DARK = ["#b62cc4", "#d04fdc", "#e37fec", "#f0b0f5", "#fdeafe"];
+export const HEARD_NONE = "#8a8f98";
+// Heat map view: the same hue as a glow. Each stop is [how much, colour, how solid]. Little is
+// nearly clear, so the map shows through, and a lot is the far end of the ramp.
+const HEAT_STOPS = [[0, "#e9b4ec", 0], [0.12, "#e3a3e7", 0.5], [0.4, "#bb50c3", 0.8], [0.7, "#93239d", 0.9], [1, "#3d0643", 0.96]];
+const HEAT_STOPS_DARK = [[0, "#7a1787", 0], [0.12, "#96229f", 0.55], [0.4, "#c341d0", 0.82], [0.68, "#e889f0", 0.9], [0.88, "#f8cdfa", 0.95], [1, "#ffffff", 0.98]];
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+// The colour for each of the 256 strengths a point of the heat map can have.
+const heatPalettes = {};
+function heatPalette(dark) {
+  if (!heatPalettes[dark]) {
+    const stops = (dark ? HEAT_STOPS_DARK : HEAT_STOPS).map(([at, hex, a]) => [at, ...rgb(hex), a * 255]);
+    const pal = new Uint8ClampedArray(256 * 4);
+    for (let i = 0; i < 256; i++) {
+      const v = i / 255, j = Math.max(1, stops.findIndex((st) => st[0] >= v)), a = stops[j - 1], b = stops[j];
+      const f = (v - a[0]) / (b[0] - a[0] || 1);
+      for (let c = 1; c <= 4; c++) pal[i * 4 + c - 1] = a[c] + (b[c] - a[c]) * f;
+    }
+    heatPalettes[dark] = pal;
+  }
+  return heatPalettes[dark];
+}
+// One place heard, as a soft round spot of the given radius: solid in the middle, gone at the edge.
+const heatSpots = new Map();
+function heatSpot(r) {
+  if (!heatSpots.has(r)) {
+    if (heatSpots.size > 60) heatSpots.clear(); // a zoom passes through many sizes
+    const cv = document.createElement("canvas");
+    cv.width = cv.height = r * 2;
+    const g = cv.getContext("2d"), fall = g.createRadialGradient(r, r, 0, r, r, r);
+    for (const [at, a] of [[0, 1], [0.15, 0.92], [0.3, 0.72], [0.45, 0.48], [0.6, 0.27], [0.75, 0.12], [0.9, 0.03], [1, 0]]) fall.addColorStop(at, `rgba(0, 0, 0, ${a})`);
+    g.fillStyle = fall; g.fillRect(0, 0, r * 2, r * 2);
+    heatSpots.set(r, cv);
+  }
+  return heatSpots.get(r);
+}
+export const HEARD_LABELS = {
+  share: ["under 25%", "25–49%", "50–74%", "75–99%", "all"],
+  count: ["1", "2–4", "5–19", "20–99", "100+"],
+  recent: ["over 90 days", "30–90 days", "7–30 days", "1–7 days", "last 24 h"],
+};
+// Which of the five steps a square [row, col, heard, missed, last heard] falls in.
+// -1: packets were sent from there and none was heard; null: nothing to draw in this mode.
+export function heardStep(cell, mode, nowS) {
+  const heard = cell[2], missed = cell[3];
+  if (!heard) return mode === "share" && missed ? -1 : null;
+  if (mode === "heat") return 0; // drawn as a glow, not in steps
+  if (mode === "count") return heard >= 100 ? 4 : heard >= 20 ? 3 : heard >= 5 ? 2 : heard >= 2 ? 1 : 0;
+  if (mode === "recent") {
+    const days = (nowS - (cell[4] || 0)) / 86400;
+    return days < 1 ? 4 : days < 7 ? 3 : days < 30 ? 2 : days < 90 ? 1 : 0;
+  }
+  const share = heard / (heard + missed);
+  return share >= 1 ? 4 : share >= 0.75 ? 3 : share >= 0.5 ? 2 : share >= 0.25 ? 1 : 0;
+}
+
 const KIND_COLORS = {
   station: "#2b6cb0",
   object: "#c05621",
@@ -74,6 +134,10 @@ export class MapView {
     this.hoverRoute = null; // shown while the pointer is over a station
     this.hovered = null;
     this.onHover = () => {};
+    this.heard = null; // {step, size, cells: [[row, col, heard, missed, last]], mode, index}
+    this.heardHover = null;
+    this.fmtDist = (km) => `${km} km`; // the page swaps in its display unit
+    this.onHeardHover = () => {}; // (cell or null, clientX, clientY)
     this.tileCache = new Map();
     this.dirty = true;
     this._setupEvents();
@@ -99,6 +163,31 @@ export class MapView {
   setTracks(tracks) { this.tracks = tracks || new Map(); this.redraw(); }
   // Links layer: [{a, b, a_lat, a_lon, b_lat, b_lon, health, packets, a_to_b, b_to_a}] or null for off.
   setLinks(links) { this.links = links && links.length ? links : null; this.redraw(); }
+  // Heard from layer: squares of `size` degrees, each [row, col, heard, missed, last heard (s)],
+  // counted from 90 S and 180 W. mode: share | count | recent | heat. null turns it off.
+  setHeard(h) {
+    this.heard = h && h.cells.length ? { ...h, index: new Map(h.cells.map((c) => [`${c[0]}/${c[1]}`, c])) } : null;
+    this._heardHover(null);
+    this.redraw();
+  }
+  heardAt(lat, lon) {
+    const h = this.heard;
+    if (!h) return null;
+    const row = Math.floor(Math.floor((lat + 90) * 100 + 1e-7) / h.step), col = Math.floor(Math.floor((lon + 180) * 100 + 1e-7) / h.step);
+    const cell = h.index.get(`${row}/${col}`);
+    return cell && heardStep(cell, h.mode, Date.now() / 1000) != null ? cell : null; // only what is drawn
+  }
+  // On a dark map the ramp runs the other way, so that more is always the stronger colour.
+  darkSurface() {
+    if (this.layer) return !!this._darkNow();
+    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(this._theme().bg);
+    return !!m && (parseInt(m[1], 16) * 299 + parseInt(m[2], 16) * 587 + parseInt(m[3], 16) * 114) / 1000 < 110;
+  }
+  heardColors() { return this.darkSurface() ? HEARD_RAMP_DARK : HEARD_RAMP; }
+  // The heat map's colours from little to a lot, as the stops of a CSS gradient (for the legend).
+  heatGradient() {
+    return (this.darkSurface() ? HEAT_STOPS_DARK : HEAT_STOPS).map(([at, hex, a]) => `rgba(${rgb(hex).join(", ")}, ${a}) ${at * 100}%`).join(", ");
+  }
   setSpokes(me, pts) { this.spokes = me && pts.length ? { me, pts } : null; this.redraw(); }
   setLayer(layer) {
     this.layer = layer ? layer.id : null;
@@ -193,6 +282,7 @@ export class MapView {
 
     c.addEventListener("pointerdown", (e) => {
       c.setPointerCapture(e.pointerId);
+      if (this.heardHover) this._heardHover(null); // its note would stay put while the map moves
       pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
       if (pointers.size === 1) {
         drag = { x: e.offsetX, y: e.offsetY, moved: false, center: lonLatToWorld(this.center[0], this.center[1], this.zoom) };
@@ -205,7 +295,10 @@ export class MapView {
     c.addEventListener("pointermove", (e) => {
       const [lon, lat] = this.screenToLonLat(e.offsetX, e.offsetY);
       this.onCursor(lat, lon);
-      if (pointers.size === 0 && e.pointerType !== "touch") this._hover(this._hit(e.offsetX, e.offsetY));
+      if (pointers.size === 0 && e.pointerType !== "touch") {
+        this._hover(this._hit(e.offsetX, e.offsetY));
+        if (this.heard) this._heardHover(this.hovered ? null : this.heardAt(lat, lon), e.clientX, e.clientY);
+      }
       if (!pointers.has(e.pointerId)) return;
       pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
       if (pinch && pointers.size === 2) {
@@ -231,7 +324,7 @@ export class MapView {
     };
     c.addEventListener("pointerup", end);
     c.addEventListener("pointercancel", end);
-    c.addEventListener("pointerleave", () => this._hover(null));
+    c.addEventListener("pointerleave", () => { this._hover(null); this._heardHover(null); });
     c.addEventListener("wheel", (e) => {
       e.preventDefault();
       const delta = e.deltaMode === 1 ? -e.deltaY / 3 : -e.deltaY / 240;
@@ -257,6 +350,15 @@ export class MapView {
     if (cl) { this.zoomBy(2, cl.x, cl.y); return; } // open a cluster by zooming into it
     const best = this._hit(sx, sy);
     this.onSelect(best ? best.name : null);
+    if (this.heard) { // a tap on a square says what it stands for (there is no hover on a touch screen)
+      const [lon, lat] = this.screenToLonLat(sx, sy), r = this.canvas.getBoundingClientRect();
+      this._heardHover(best ? null : this.heardAt(lat, lon), r.left + sx, r.top + sy);
+    }
+  }
+
+  _heardHover(cell, x = 0, y = 0) {
+    if (cell !== this.heardHover) { this.heardHover = cell; this.redraw(); }
+    this.onHeardHover(cell, x, y);
   }
 
   // Station marker under a screen point (16px hit radius), or null.
@@ -320,6 +422,7 @@ export class MapView {
     if (this.layer) this._drawTiles();
     this._drawCoverage();
     this._drawGrid(t);
+    this._drawHeard(t);
     this._drawAreas(t);
     this._drawShapes(t);
     this._drawLinks(t);
@@ -333,6 +436,87 @@ export class MapView {
   // Tile zoom the map is currently drawing from (what offline coverage means).
   tileZoom() {
     return Math.max(this.minTileZoom, Math.min(this.maxTileZoom, Math.round(this.zoom)));
+  }
+
+  // Where a radio hears from: one square per patch of ground, coloured by how much of what was
+  // sent from there it received (or how often, or how lately). Grey: none of it.
+  _drawHeard(t) {
+    const h = this.heard;
+    if (!h) return;
+    const ctx = this.ctx, dark = this.darkSurface(), ramp = this.heardColors(), nowS = Date.now() / 1000;
+    const box = (c) => {
+      const south = c[0] * h.size - 90, west = c[1] * h.size - 180;
+      const [x1, y2] = this.lonLatToScreen(west, south), [x2, y1] = this.lonLatToScreen(west + h.size, south + h.size);
+      return [x1, y1, x2 - x1, y2 - y1];
+    };
+    // Quieten the map underneath, so the squares are the strongest thing on it.
+    ctx.fillStyle = dark ? "rgba(6, 9, 14, .55)" : "rgba(255, 255, 255, .55)";
+    ctx.fillRect(0, 0, this.width, this.height);
+    const heard = [];
+    if (h.mode === "heat") this._drawHeat(h, dark, box);
+    else for (const c of h.cells) {
+      const step = heardStep(c, h.mode, nowS);
+      if (step == null) continue;
+      const [x, y, w, hgt] = box(c);
+      if (x + w < 0 || y + hgt < 0 || x > this.width || y > this.height) continue;
+      if (step >= 0) { heard.push([step, x, y, w, hgt]); continue; }
+      // Sent from here and never heard: a faint grey box, so the coloured squares are what the eye finds.
+      const gap = w >= 6 ? 1 : 0; // a sliver of map between neighbours once they are big enough
+      ctx.globalAlpha = dark ? 0.3 : 0.26; ctx.fillStyle = HEARD_NONE;
+      ctx.fillRect(x + gap / 2, y + gap / 2, w - gap, hgt - gap);
+    }
+    // Heard: solid colour with a thin edge of the opposite tone, drawn over the grey ones.
+    ctx.strokeStyle = dark ? "#ffffff" : "#3d0643"; ctx.lineWidth = 1; ctx.setLineDash([]);
+    for (const [step, x, y, w, hgt] of heard) {
+      ctx.globalAlpha = 0.94; ctx.fillStyle = ramp[step];
+      ctx.fillRect(x, y, w, hgt);
+      ctx.globalAlpha = dark ? 0.95 : 0.8; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, hgt - 1);
+    }
+    ctx.globalAlpha = 1;
+    if (this.heardHover) {
+      const [x, y, w, hgt] = box(this.heardHover);
+      ctx.setLineDash([]);
+      ctx.lineWidth = 4; ctx.strokeStyle = t.halo; ctx.strokeRect(x, y, w, hgt);
+      ctx.lineWidth = 2; ctx.strokeStyle = t.text; ctx.strokeRect(x, y, w, hgt);
+    }
+  }
+
+  // Heat map view: every square the radio has heard from, as a soft spot. Spots build up where
+  // squares are close together and where more packets came from (on a log scale, so one busy
+  // digipeater does not drown the rest). What has built up at each point of the screen is then
+  // given its colour. Worked out once and kept until the view, the data or the map's tone changes.
+  _drawHeat(h, dark, box) {
+    const w = Math.max(1, Math.round(this.width)), hgt = Math.max(1, Math.round(this.height));
+    const key = `${this.center[0]}/${this.center[1]}/${this.zoom}/${w}x${hgt}/${dark}`;
+    if (!this._heat || this._heat.of !== h || this._heat.key !== key) {
+      const cv = this._heat ? this._heat.canvas : document.createElement("canvas");
+      if (cv.width !== w || cv.height !== hgt) { cv.width = w; cv.height = hgt; }
+      const hc = cv.getContext("2d", { willReadFrequently: true });
+      hc.clearRect(0, 0, w, hgt);
+      let most = 1;
+      for (const c of h.cells) if (c[2] > most) most = c[2];
+      const top = Math.log1p(most);
+      // A spot spreads a little past its own square, and is never too small to see.
+      const r = Math.round(Math.max(26, box(h.cells[0])[2] * 1.6)), spot = heatSpot(r);
+      for (const c of h.cells) {
+        if (!c[2]) continue;
+        const [x, y, cw, ch] = box(c), cx = x + cw / 2, cy = y + ch / 2;
+        if (cx < -r || cy < -r || cx > w + r || cy > hgt + r) continue;
+        hc.globalAlpha = 0.42 + 0.58 * (Math.log1p(c[2]) / top); // one packet still shows
+        hc.drawImage(spot, cx - r, cy - r);
+      }
+      hc.globalAlpha = 1;
+      const img = hc.getImageData(0, 0, w, hgt), px = img.data, pal = heatPalette(dark);
+      for (let i = 3; i < px.length; i += 4) {
+        const at = px[i] * 4;
+        if (!at) continue;
+        px[i - 3] = pal[at]; px[i - 2] = pal[at + 1]; px[i - 1] = pal[at + 2]; px[i] = pal[at + 3];
+      }
+      hc.putImageData(img, 0, 0);
+      this._heat = { of: h, key, canvas: cv };
+    }
+    this.ctx.globalAlpha = 1;
+    this.ctx.drawImage(this._heat.canvas, 0, 0, this.width, this.height);
   }
 
   // One line per pair of stations that reached each other by radio. Colour is the link's health,
@@ -389,7 +573,7 @@ export class MapView {
         ctx.lineWidth = w; ctx.strokeStyle = c; ctx.lineCap = "round";
         ctx.beginPath(); ctx.moveTo(mx, my); ctx.lineTo(x, y); ctx.stroke();
       }
-      const label = `${p.role === "igate" ? "🌐" : "⇄"} ${p.call}${p.km != null ? ` · ${p.km} km` : ""} · ${p.packets}×`;
+      const label = `${p.role === "igate" ? "🌐" : "⇄"} ${p.call}${p.km != null ? ` · ${this.fmtDist(p.km)}` : ""} · ${p.packets}×`;
       ctx.font = "700 12px system-ui, sans-serif"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
       ctx.lineWidth = 3; ctx.strokeStyle = t.halo; ctx.strokeText(label, x + 14, y - 14);
       ctx.fillStyle = t.text; ctx.fillText(label, x + 14, y - 14);
@@ -433,7 +617,7 @@ export class MapView {
       ctx.lineTo(mx + Math.cos(a - 2.5) * 8, my + Math.sin(a - 2.5) * 8);
       ctx.closePath(); ctx.fill();
       if (pts[i].km_from_prev != null) {
-        const label = `${pts[i].km_from_prev} km`;
+        const label = this.fmtDist(pts[i].km_from_prev);
         ctx.font = "600 11px system-ui, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
         ctx.lineWidth = 3; ctx.strokeStyle = t.halo; ctx.strokeText(label, mx, my - 8);
         ctx.fillStyle = t.text; ctx.fillText(label, mx, my - 8); ctx.fillStyle = t.accent;
@@ -755,6 +939,8 @@ export class MapView {
     // count bubble (click it to zoom in). Your own and the selected one stay.
     this.clusters = [];
     this.clustered = new Set();
+    // With the Heard from layer on, the markers step back so its squares can be seen between them.
+    const fade = this.heard ? 0.45 : 1;
     if (this.zoom < 12 && vis.length > 25) {
       // Greedy grouping: each marker joins the first group whose centre is
       // within 40px, so one crowded spot becomes one bubble.
@@ -776,6 +962,7 @@ export class MapView {
         g.members.forEach((n) => this.clustered.add(n));
       }
     }
+    ctx.globalAlpha = fade;
     for (const c of this.clusters) {
       const r = 13 + Math.min(8, Math.log2(c.n) * 2);
       ctx.beginPath(); ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
@@ -790,6 +977,7 @@ export class MapView {
       const [x, y] = this.lonLatToScreen(st.lon, st.lat);
       if (x < -50 || y < -50 || x > this.width + 50 || y > this.height + 50) continue;
       const color = !st.alive ? KIND_COLORS.dead : st.local ? KIND_COLORS.local : KIND_COLORS[st.kind] || KIND_COLORS.station;
+      ctx.globalAlpha = st.name === this.selected || st.name === this.hovered || st.local ? 1 : fade;
       // Heading vector for moving stations
       if (st.course && st.speed_knots && st.speed_knots > 1) {
         const r = ((st.course - 90) * Math.PI) / 180;
@@ -839,5 +1027,6 @@ export class MapView {
         }
       }
     }
+    ctx.globalAlpha = 1;
   }
 }

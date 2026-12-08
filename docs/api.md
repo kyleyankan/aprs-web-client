@@ -37,6 +37,7 @@ Use your server's address in place of `localhost:8000`.
 | `GET /api/v1/bulletins` | Bulletins, announcements and group bulletins heard |
 | `GET /api/v1/links` | Which stations reached each other by radio, and how well |
 | `GET /api/v1/packets` | The raw packets |
+| `GET /api/v1/heard/heatmap.png` | Where a radio hears from, as a picture |
 
 ## Lists
 
@@ -204,6 +205,50 @@ curl "http://localhost:8000/api/v1/packets?since=10m&format=text"
 
 The packet log is kept for 7 days by default (`PACKET_RETENTION_DAYS`).
 
+## Heat map picture
+
+`/api/v1/heard/heatmap.png` answers a PNG picture instead of JSON: everywhere one radio has received
+from, drawn like the **Heat map** view of the map's Heard from layer (see the
+[user guide](user-guide.md)). Brighter means more packets, or more places close together.
+
+```bash
+curl -o heard.png "http://localhost:8000/api/v1/heard/heatmap.png"
+```
+
+With no options it shows everything the first radio has ever heard, fitted to the picture, over
+the first map layer, with your own station marked.
+
+| Option | Meaning |
+|---|---|
+| `conn` | Which radio: a connection id such as `tnc1` (`/api/v1` lists them). Default: the first radio. APRS-IS connections have no heat map. |
+| `width`, `height` | Size in pixels, 200 to 2048. Default 1200 by 800. |
+| `bbox` | Show this area: `west,south,east,north` in decimal degrees |
+| `center`, `zoom` | Or put a place in the middle (`lat,lon`) at a map zoom from 1 to 16 (default 10) |
+| `months` | How far back to look, in calendar months including this one. Default 0: everything kept. |
+| `map` | The map underneath: a layer id from the Offline maps page (`usgs-topo`, `usgs-imagery`, `usgs-relief`, or `local` for your own tiles), or `none` for a clear background. Default: the first layer. |
+| `theme` | `dark` (the default) or `light` |
+| `legend` | `false` to leave out everything written on the picture: the scale, the map's credit and the note shown when nothing has been heard |
+| `home` | `false` to leave out the mark at your own station |
+
+Give `bbox` or `center`, not both (`center` is used if you give both). The picture keeps the size
+you ask for, so an area of another shape gets more map around it.
+
+`map=none&legend=false&home=false` gives the heat alone on a clear background, for laying over a
+map of your own. Use `theme=light` if that map is light: the colours then run from pale to dark
+instead of from dark to white.
+
+```bash
+curl -o overlay.png "http://localhost:8000/api/v1/heard/heatmap.png?bbox=-76,39.5,-74.5,40.5&map=none&legend=false&home=false"
+```
+
+The map comes from the same tiles as the map page. A tile the server does not have yet is fetched
+and kept if map downloads are on; without it, that part of the picture is filled from a tile
+further out, or left plain. On the dark theme a map is redrawn dark, as the page's **Dark map**
+switch does; satellite imagery is only dimmed.
+
+How long the counts are kept is set by `HEARD_RETENTION_DAYS`. A picture may be reused by your
+browser or program for two minutes.
+
 ## Who can read it
 
 By default the API is as open as the web page: anyone who can reach the app can read it, including
@@ -221,8 +266,10 @@ curl -H "X-API-Key: your-key" http://localhost:8000/api/v1/stations
 curl "http://localhost:8000/api/v1/stations?key=your-key"
 ```
 
-Without it the answer is 401. The key protects only `/api/v1`. The web page and its own API stay
-open, so the key does not make the app safe to put on the internet.
+A program that sends bearer tokens can send it that way instead (`Authorization: Bearer your-key`).
+
+Without it the answer is 401. The key protects `/api/v1` and the [metrics page](metrics.md). The
+web page and its own API stay open, so the key does not make the app safe to put on the internet.
 
 **Web pages on other sites.** A browser will not let a page from another site read this API unless
 you allow that site. Set `API_CORS_ORIGINS` to the sites that may, separated by commas, or `*` for

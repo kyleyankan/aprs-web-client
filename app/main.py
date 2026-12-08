@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -8,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
 from starlette.types import Scope
 
+from app.api.metrics import router as metrics_router
 from app.api.routes import router, tiles_router, ws_router
 from app.api.v1 import router as v1_router
 from app.core.config import Settings, get_settings
@@ -30,6 +32,16 @@ class AppFiles(StaticFiles):
         response = await super().get_response(path, scope)
         response.headers["Cache-Control"] = "no-cache"
         return response
+
+
+def page_build(static_dir: Path = STATIC_DIR) -> str:
+    """A short fingerprint of the page's own files. A page left open compares it with the one
+    it loaded to notice that the server has since been updated."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in static_dir.rglob("*") if p.suffix in (".html", ".js", ".css")):
+        digest.update(path.relative_to(static_dir).as_posix().encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:12]
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -64,8 +76,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await engine.dispose()
 
     app = FastAPI(title="APRS Web Client", lifespan=lifespan)
+    app.state.build = page_build()
     app.include_router(router)
     app.include_router(v1_router)
+    app.include_router(metrics_router)
     app.include_router(tiles_router)
     app.include_router(ws_router)
     app.mount("/", AppFiles(directory=STATIC_DIR, html=True), name="static")

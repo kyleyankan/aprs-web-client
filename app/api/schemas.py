@@ -225,6 +225,9 @@ class StatusOut(BaseModel):
     tncs_enabled: int = 0
     tncs: list[dict[str, Any]] = []
     path: str
+    # What needs looking at: a radio gone quiet, transmissions nobody repeats.
+    warnings: list[dict[str, str]] = []
+    build: str = ""  # fingerprint of the page's files (only from GET /api/status)
     map_default_lat: float
     map_default_lon: float
     map_default_zoom: float

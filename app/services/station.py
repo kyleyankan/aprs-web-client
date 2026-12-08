@@ -12,12 +12,12 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api import schemas
 from app.core.config import Settings
-from app.core.db import utcnow
+from app.core.db import utcnow, via_is
 from app.models import (
     Alert,
     AppSetting,
@@ -31,11 +31,12 @@ from app.models import (
     TrackPoint,
     WeatherReport,
 )
-from app.services import aprs, ax25, devices
+from app.services import aprs, ax25, devices, heard, metrics
 from app.services.aprsis import AprsIsClient
 from app.services.hub import EventHub
 from app.services.packet_info import haversine_km, path_hops
 from app.services.station_config import KEY_PREFIX, StationConfig, TncConfig
+from app.services.stats import airtime_s
 from app.services.tnc import KissTncClient, TncNotConnected
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,26 @@ TICK_SECONDS = 2.0
 TX_PAUSED_KEY = "tx_paused"
 DEDUPE_S = 30.0  # same packet heard on two TNCs within this window counts once
 
+# A radio has "gone quiet" when, over the last QUIET_WINDOW_H hours, it heard no more than
+# QUIET_FRACTION of what is usual for it at that time of day.  Only judged when enough packets
+# were expected for that to mean something, and once it has been connected long enough to have
+# heard them.
+QUIET_WINDOW_H = 3.0
+QUIET_MIN_WINDOW_H = 0.5
+QUIET_FRACTION = 0.1
+QUIET_MIN_EXPECTED = 12
+QUIET_MIN_DAYS = 2  # earlier days to compare with before "usual" means anything
+# Silent: nothing at all for this long, from a radio that heard this many packets earlier in
+# the week (one that never hears anything is not news).
+SILENT_AFTER_H = 24
+SILENT_MIN_BEFORE = 100
+# "Nobody repeats you": this many packets sent by radio with a path, none heard coming back.
+UNHEARD_WINDOW_H = 6
+UNHEARD_MIN_SENT = 6
+HEALTH_CHECK_S = 300
+HEALTH_ALERT_AGAIN_S = 12 * 3600
+HEARD_CHECK_S = 30.0  # how often to look for a new stretch of the packet log to count
+
 
 class TxDisabled(RuntimeError):
     pass
@@ -54,6 +75,24 @@ class TxDisabled(RuntimeError):
 
 def dump(schema: type[BaseModel], obj: Any) -> dict[str, Any]:
     return schema.model_validate(obj).model_dump(mode="json")
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _span(hours: float) -> str:
+    """A length of time in the unit a person would say it in."""
+    if hours >= 48:
+        return f"{hours / 24:.0f} days"
+    if hours >= 1.5:
+        return f"{hours:.0f} hours"
+    return f"{hours * 60:.0f} minutes"
+
+
+def _rowcount(result: Any) -> int:
+    """How many rows a DELETE removed (0 where the database does not say)."""
+    return max(0, int(getattr(result, "rowcount", 0) or 0))
 
 
 class AprsStation:
@@ -88,6 +127,14 @@ class AprsStation:
         self._tick_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._last_prune = utcnow() - timedelta(days=1)
+        # Things the operator should look at: [{kind, conn, name, text, since}] (see _check_health).
+        self.health: list[dict[str, str]] = []
+        self._last_health = utcnow() - timedelta(seconds=HEALTH_CHECK_S - 60)
+        # The heard log: what each radio hears and misses (see app/services/heard.py).
+        self._heard = heard.State()
+        self._heard_next = time.monotonic() + 5
+        # Counts since the app started, for Prometheus (see app/services/metrics.py).
+        self.metrics = metrics.Metrics()
         # Operator kill switch. Starts paused until the stored value is read,
         # so nothing can slip out during startup.
         self.tx_paused = True
@@ -200,6 +247,7 @@ class AprsStation:
                     "connects": c.connect_count if c else 0,
                     "frames_in": c.frames_in if c else 0,
                     "frames_out": c.frames_out if c else 0,
+                    "quiet": next((w["text"] for w in self.health if w["conn"] == t.id), None),
                 }
             )
         return out
@@ -234,6 +282,15 @@ class AprsStation:
                 self._next_beacon = utcnow()  # changed: announce the new position now
             if old.mycall != new.mycall:
                 log.warning("Callsign changed from %s to %s", old.mycall, new.mycall)
+                # The old callsign is no longer this station: if it is heard again it is someone
+                # else's (another radio of the same operator, say), not ours.
+                async with self.sm() as s:
+                    await s.execute(
+                        update(Station)
+                        .where(Station.name == old.mycall, Station.kind == "station")
+                        .values(local=False)
+                    )
+                    await s.commit()
             if not (new.status_enabled and new.status_text):
                 self._next_status = None
             elif (old.status_enabled, old.status_text) != (
@@ -352,6 +409,7 @@ class AprsStation:
             "tncs_enabled": len(enabled),
             "tncs": tncs,
             "path": self.cfg.aprs_path,
+            "warnings": self.health,
         }
 
     async def _on_tnc_status(self, up: bool) -> None:
@@ -392,6 +450,9 @@ class AprsStation:
     async def handle_packet(self, source: str, dest: str, path: list[str], info: str, tnc_id: str) -> None:
         """One received APRS packet from any connection (KISS or APRS-IS)."""
         now = utcnow()
+        # A zero byte cannot be stored as text; without this the whole packet would be lost.
+        source, dest, info = aprs.clean_text(source), aprs.clean_text(dest), aprs.clean_text(info)
+        path = [aprs.clean_text(p) for p in path]
         pkt = aprs.parse(source, dest, path, info)
         events: list[tuple[str, dict[str, Any]]] = []
         acks: list[tuple[str, str]] = []
@@ -401,6 +462,13 @@ class AprsStation:
         async with self._rx_lock:
             self._auto_replies = []
             dup_of = self._is_cross_tnc_duplicate(pkt, tnc_id)
+            self.metrics.packet_received(
+                tnc_id,
+                pkt.type,
+                duplicate=dup_of is not None,
+                invalid=bool(pkt.error),
+                air_s=self._air_s(tnc_id, len(pkt.path), len(pkt.info)),
+            )
             async with self.sm() as s:
                 row = Packet(
                     ts=now,
@@ -701,13 +769,7 @@ class AprsStation:
         elif d["def"] == "UNIT":
             row.unit = [v[:20] for v in values[:13]]
         elif d["def"] == "EQNS":
-            nums: list[float] = []
-            for v in values[:15]:
-                try:
-                    nums.append(float(v))
-                except ValueError:
-                    nums.append(0.0)
-            row.eqns = nums
+            row.eqns = [aprs.finite(v) for v in values[:15]]
         elif d["def"] == "BITS":
             row.bits = "".join(c for c in values[0] if c in "01")[:8] if values else None
             row.title = ",".join(values[1:])[:64] or None
@@ -919,6 +981,9 @@ class AprsStation:
         if not sent_on:
             raise TncNotConnected("sending failed on every TNC")
         via = ",".join(t.id for t in sent_on)[:128]
+        ptype = aprs.parse(self.mycall, self.settings.aprs_tocall, [], info).type
+        for t in sent_on:
+            self.metrics.packet_sent(t.id, ptype, self._air_s(t.id, len(digis), len(info)))
         row = Packet(
             ts=utcnow(),
             direction="tx",
@@ -926,7 +991,7 @@ class AprsStation:
             dest=self.settings.aprs_tocall,
             path=path,
             info=info,
-            ptype=aprs.parse(self.mycall, self.settings.aprs_tocall, [], info).type,
+            ptype=ptype,
             tnc=", ".join(t.name for t in sent_on)[:32],
             via=via,
         )
@@ -939,6 +1004,15 @@ class AprsStation:
             await s.flush()
         await self.hub.broadcast("packet", dump(schemas.PacketOut, row))
         return via
+
+    def _air_s(self, tnc_id: str, hops: int, chars: int) -> float:
+        """Estimated seconds on the air of one packet with ``hops`` path entries and ``chars``
+        characters of text, on a radio connection; 0 on APRS-IS, which takes no airtime."""
+        t = self.cfg.tnc(tnc_id)
+        if t is None or t.kind != "kiss":
+            return 0.0
+        st = self.settings
+        return airtime_s(1, hops, chars, st.airtime_baud, st.airtime_txdelay_ms / 1000)
 
     def _require_tx(self) -> None:
         if not self.tx_configured:
@@ -1175,6 +1249,32 @@ class AprsStation:
             if now - self._last_prune > timedelta(hours=1):
                 await self._prune(now)
                 self._last_prune = now
+            if now - self._last_health > timedelta(seconds=HEALTH_CHECK_S):
+                self._last_health = now
+                await self._check_health(now)
+            if time.monotonic() >= self._heard_next:
+                await self._track_heard(now)
+
+    def radio_bands(self) -> dict[str, str]:
+        """Each radio connection and the kind of signal it receives."""
+        return {t.id: t.radio_band for t in self.cfg.tncs if t.kind == "kiss"}
+
+    def location(self) -> tuple[float, float] | None:
+        c = self.cfg
+        return (c.beacon_lat, c.beacon_lon) if c.beacon_lat is not None and c.beacon_lon is not None else None
+
+    async def _track_heard(self, now: datetime) -> None:
+        """Add the next stretch of the packet log to the heard log.  After an update the first
+        runs work through the whole log, a half hour of it at a time."""
+        more = False
+        try:
+            async with self.sm() as s:
+                more = await heard.advance(
+                    s, self._heard, now=now, radios=self.radio_bands(), mycall=self.mycall, me=self.location()
+                )
+        except Exception:
+            log.exception("Could not update the heard log")
+        self._heard_next = time.monotonic() + (0 if more else HEARD_CHECK_S)
 
     async def _tick_messages(self, now: datetime) -> None:
         async with self.sm() as s:
@@ -1306,11 +1406,223 @@ class AprsStation:
                 return
         item.next_tx = now + timedelta(seconds=item.interval_s)
 
+    async def _check_health(self, now: datetime) -> None:
+        """Notice a radio that has gone quiet, and transmissions that nobody repeats.  What is
+        found is kept in ``self.health`` for the header and raised once as an alert."""
+        found: dict[tuple[str, str], tuple[str, str]] = {}  # (kind, connection id) -> (name, text)
+        before = {(w["kind"], w["conn"]): w for w in self.health}
+        radios = [t for t in self.cfg.tncs if t.kind == "kiss" and t.enabled]
+        days = max(1, min(7, self.settings.packet_retention_days))
+        async with self.sm() as s:
+            for t in radios:
+                c = self.tncs.get(t.id)
+                if c is None or not c.connected or not c.connected_since:
+                    continue  # offline is its own, louder, warning
+                key = ("quiet", t.id)
+                up_h = (time.time() - c.connected_since) / 3600
+                if up_h < QUIET_MIN_WINDOW_H:
+                    if key in before:  # just reconnected: too soon to say it has recovered
+                        found[key] = (t.name, before[key]["text"])
+                    continue
+                others = [Packet.direction == "rx", Packet.via == t.id, Packet.source != self.mycall]
+
+                async def heard_since(start: datetime, others: list[Any] = others) -> int:
+                    q = select(func.count()).select_from(Packet).where(*others, Packet.ts >= start)
+                    return int((await s.execute(q)).scalar_one())
+
+                first, last, week = (
+                    await s.execute(
+                        select(func.min(Packet.ts), func.max(Packet.ts), func.count()).where(
+                            *others, Packet.ts >= now - timedelta(days=days)
+                        )
+                    )
+                ).one()
+                text = ""
+                if t.expect_per_hour:
+                    # 1. The operator's own minimum, over long enough to expect a dozen packets.
+                    window_h = min(
+                        up_h, max(QUIET_WINDOW_H, min(24.0, QUIET_MIN_EXPECTED / t.expect_per_hour))
+                    )
+                    recent = await heard_since(now - timedelta(hours=window_h))
+                    if t.expect_per_hour * window_h >= 3 and recent < t.expect_per_hour * window_h:
+                        text = (
+                            f"{t.name} has gone quiet: {_count(recent, 'packet')} heard in the last "
+                            f"{_span(window_h)}, where at least {t.expect_per_hour} an hour is expected."
+                        )
+                if not text and first is not None:
+                    # 2. Far less than in the same hours of the earlier days there is a record of.
+                    # Traffic follows the clock (mobiles by day, little at night), so an average
+                    # over the whole week would call every night quiet.
+                    window_h = min(QUIET_WINDOW_H, up_h)
+                    start = now - timedelta(hours=window_h)
+                    same_hours = []
+                    for back in range(1, days + 1):
+                        if start - timedelta(days=back) < first:
+                            break
+                        same_hours.append(
+                            and_(
+                                Packet.ts >= start - timedelta(days=back),
+                                Packet.ts < now - timedelta(days=back),
+                            )
+                        )
+                    if len(same_hours) >= QUIET_MIN_DAYS:
+                        earlier = (
+                            await s.execute(
+                                select(func.count()).select_from(Packet).where(*others, or_(*same_hours))
+                            )
+                        ).scalar_one()
+                        expected = earlier / len(same_hours)
+                        recent = await heard_since(start)
+                        if expected >= QUIET_MIN_EXPECTED and recent <= QUIET_FRACTION * expected:
+                            text = (
+                                f"{t.name} has gone quiet: {_count(recent, 'packet')} heard in the last "
+                                f"{_span(window_h)}, where about {expected / window_h:.0f} an hour is usual "
+                                "at this time of day."
+                            )
+                if not text and last is not None and up_h >= QUIET_WINDOW_H:
+                    # 3. Nothing at all for a day, after a week in which it did hear things.
+                    silent_h = (now - last).total_seconds() / 3600
+                    if silent_h >= SILENT_AFTER_H and week >= SILENT_MIN_BEFORE:
+                        text = (
+                            f"{t.name} has heard nothing for {_span(silent_h)}. Its last packet was on "
+                            f"{last:%-d %b at %H:%M} UTC; it heard {week} earlier in the week."
+                        )
+                if text:
+                    found[key] = (t.name, f"{text} Check the radio, its audio level and the antenna.")
+
+            sending = [t.id for t in radios if t.transmit]
+            if sending:
+                since = now - timedelta(hours=UNHEARD_WINDOW_H)
+                sent = (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(Packet)
+                        .where(
+                            Packet.direction == "tx",
+                            Packet.ts >= since,
+                            Packet.path != "",
+                            via_is(Packet.via, sending),
+                        )
+                    )
+                ).scalar_one()
+                if sent >= UNHEARD_MIN_SENT:
+                    # Our own packet coming back: repeated by a digipeater (a used hop, marked *)
+                    # or passed to the internet by an iGate (a q construct).
+                    back = (
+                        await s.execute(
+                            select(func.count())
+                            .select_from(Packet)
+                            .where(
+                                Packet.direction == "rx",
+                                Packet.ts >= since,
+                                Packet.source == self.mycall,
+                                or_(Packet.path.like("%*%"), Packet.path.like("%qA%")),
+                            )
+                        )
+                    ).scalar_one()
+                    if back == 0:
+                        found[("unheard", "")] = (
+                            "Transmit",
+                            f"Nobody is repeating you: none of the {sent} packets sent by radio in the last "
+                            f"{UNHEARD_WINDOW_H} hours was heard back from a digipeater or an iGate. "
+                            "Check transmit power, the antenna and the path.",
+                        )
+
+            health = [
+                {
+                    "kind": kind,
+                    "conn": conn,
+                    "name": name,
+                    "text": text,
+                    "since": before[(kind, conn)]["since"] if (kind, conn) in before else now.isoformat(),
+                }
+                for (kind, conn), (name, text) in found.items()
+            ]
+            events: list[tuple[str, dict[str, Any]]] = []
+            mono = time.monotonic()
+            for w in health:
+                key = (w["kind"], w["conn"])
+                if (
+                    key in before
+                    or mono - self._alerted.get((f"health:{w['conn']}", w["kind"]), -1e9)
+                    < HEALTH_ALERT_AGAIN_S
+                ):
+                    continue
+                self._alerted[(f"health:{w['conn']}", w["kind"])] = mono
+                alert = Alert(
+                    ts=now, kind=w["kind"], station=w["name"][:16], text=w["text"][:255], read=False
+                )
+                s.add(alert)
+                await s.flush()
+                events.append(("alert", dump(schemas.AlertOut, alert)))
+            await s.commit()
+        changed = [(w["kind"], w["conn"], w["text"]) for w in health] != [
+            (w["kind"], w["conn"], w["text"]) for w in self.health
+        ]
+        self.health = health
+        for kind, payload in events:
+            await self.hub.broadcast(kind, payload)
+        if changed:
+            await self.hub.broadcast("status", self.status())
+
     async def _prune(self, now: datetime) -> None:
-        cutoff = now - timedelta(days=self.settings.packet_retention_days)
+        """Drop what is past its keeping time: the packet log and graphs, then the stations,
+        objects, overheard messages and other stations' bulletins that have gone quiet."""
+        st, c = self.settings, self.cfg
+        cutoff = now - timedelta(days=st.packet_retention_days)
         async with self.sm() as s:
             await s.execute(delete(Packet).where(Packet.ts < cutoff))
             await s.execute(delete(TrackPoint).where(TrackPoint.ts < cutoff))
             await s.execute(delete(WeatherReport).where(WeatherReport.ts < cutoff))
             await s.execute(delete(TelemetryReport).where(TelemetryReport.ts < cutoff))
+
+            quiet = [
+                and_(Station.kind.in_(kinds), Station.last_heard < now - timedelta(days=days))
+                for days, kinds in (
+                    (st.station_retention_days, ("station",)),
+                    (st.object_retention_days, ("object", "item")),
+                )
+                if days > 0
+            ]
+            gone: list[tuple[int, str]] = []
+            if quiet:
+                rows = await s.execute(
+                    select(Station.id, Station.name, Station.source).where(
+                        or_(*quiet), Station.local.is_not(True)
+                    )
+                )
+                # Your own station and objects (local) stay, and so does anything on the watch list.
+                gone = [
+                    (row_id, name)
+                    for row_id, name, source in rows.tuples()
+                    if name != self.mycall and not (c.watch_calls and c.matches(c.watch_calls, name, source))
+                ]
+            for at in range(0, len(gone), 500):
+                ids = [row_id for row_id, _ in gone[at : at + 500]]
+                names = [name for _, name in gone[at : at + 500]]
+                await s.execute(delete(TrackPoint).where(TrackPoint.station_id.in_(ids)))
+                await s.execute(delete(WeatherReport).where(WeatherReport.station_id.in_(ids)))
+                await s.execute(delete(TelemetryReport).where(TelemetryReport.station_id.in_(ids)))
+                await s.execute(delete(TelemetryDef).where(TelemetryDef.station.in_(names)))
+                await s.execute(delete(Station).where(Station.id.in_(ids)))
+
+            messages = bulletins = 0
+            if st.overheard_retention_days > 0:
+                old = now - timedelta(days=st.overheard_retention_days)
+                messages = _rowcount(
+                    await s.execute(delete(Message).where(Message.direction == "ovh", Message.ts < old))
+                )
+                bulletins = _rowcount(
+                    await s.execute(
+                        delete(Bulletin).where(Bulletin.local.is_not(True), Bulletin.last_heard < old)
+                    )
+                )
+            await heard.prune(s, now=now, keep_days=st.heard_retention_days, radios=list(self.radio_bands()))
             await s.commit()
+        if gone or messages or bulletins:
+            log.info(
+                "Forgot %d stations and objects not heard lately, %d overheard messages and %d bulletins",
+                len(gone),
+                messages,
+                bulletins,
+            )

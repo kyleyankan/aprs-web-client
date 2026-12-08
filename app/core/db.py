@@ -1,7 +1,8 @@
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import DateTime, TypeDecorator
+from sqlalchemy import ColumnElement, DateTime, TypeDecorator, false, or_
 from sqlalchemy.engine import Dialect
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
@@ -35,8 +36,32 @@ class UTCDateTime(TypeDecorator[datetime]):
         return value.astimezone(UTC)
 
 
+def via_is(column: Any, ids: Collection[str]) -> ColumnElement[bool]:
+    """A condition for "one of these connections", for a column that holds connection ids
+    separated by commas (``via`` on packets, messages and bulletins).  Putting it in the query
+    means any row limit is applied after it, not before."""
+    if not ids:
+        return false()
+    return or_(
+        *[
+            or_(
+                column == i,
+                column.startswith(f"{i},", autoescape=True),
+                column.endswith(f",{i}", autoescape=True),
+                column.contains(f",{i},", autoescape=True),
+            )
+            for i in sorted(ids)
+        ]
+    )
+
+
 def make_engine(url: str) -> AsyncEngine:
-    return create_async_engine(url, pool_pre_ping=True)
+    args: dict[str, Any] = {}
+    if url.startswith("postgresql+asyncpg"):
+        # PostgreSQL's just-in-time compiler takes about 0.2 s to start on any query it guesses
+        # is expensive, which is longer than this app's queries take to run.
+        args["server_settings"] = {"jit": "off"}
+    return create_async_engine(url, pool_pre_ping=True, connect_args=args)
 
 
 def make_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

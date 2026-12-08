@@ -84,7 +84,8 @@ automatically when the container starts.
 | `app/services/station_config.py` | The settings model behind the Settings page |
 | `app/services/packet_info.py`, `stats.py` | The packet inspector and the Stats page |
 | `app/services/tiles.py`, `tilecache.py` | Serving, saving and bulk-downloading map tiles |
-| `app/api/` | The page's own API (`/api/…`), the read-only API for other programs (`/api/v1/…`, in `v1.py`), tile server (`/tiles/…`) and WebSocket (`/ws`) |
+| `app/services/metrics.py` | The counts and the text behind `/metrics` for Prometheus |
+| `app/api/` | The page's own API (`/api/…`), the read-only API for other programs (`/api/v1/…`, in `v1.py`), the metrics page (`/metrics`, in `metrics.py`), tile server (`/tiles/…`) and WebSocket (`/ws`) |
 | `app/models/` | Database models |
 | `app/static/` | The front end: plain ES modules, no build step, no CDN. The map is a hand-written canvas renderer. |
 | `alembic/versions/` | Database migrations |

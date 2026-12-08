@@ -6,3 +6,4 @@ aiosqlite==0.20.*
 alembic==1.14.*
 pydantic-settings==2.6.*
 httpx==0.28.*
+pillow==11.*

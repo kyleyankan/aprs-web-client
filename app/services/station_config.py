@@ -56,6 +56,22 @@ class TncConfig(BaseModel):
     # syntax (e.g. "r/40.1/-75.3/50"); empty = 50 km around your beacon location.
     passcode: str = Field(default="-1", pattern=r"^-?\d{1,5}$")
     filter: str = Field(default="", max_length=120, pattern=r"^[ -~]*$")
+    # Radio only: warn when it hears fewer packets an hour than this.  0 = compare it with
+    # what it heard over the last week instead.
+    expect_per_hour: int = Field(default=0, ge=0, le=100_000)
+    # Radio only, for the heard log.  Which kind of signal it receives: a packet an iGate heard
+    # counts as missed only by a radio that could have received it.  "auto" means LoRa when the
+    # connection's name says so (see radio_band).
+    band: Literal["auto", "packet", "lora"] = "auto"
+    # Radio only: a station "heard" from further away than this is set aside as doubtful (usually
+    # a relay that did not mark the path), and packets from beyond it are not counted as missed.
+    range_km: int = Field(default=150, ge=1, le=20_000)
+
+    @property
+    def radio_band(self) -> Literal["packet", "lora"]:
+        if self.band == "auto":
+            return "lora" if "lora" in self.name.lower() else "packet"
+        return self.band
 
     @field_validator("id")
     @classmethod

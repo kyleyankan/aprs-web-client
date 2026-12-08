@@ -266,14 +266,31 @@ _WX_WIND_RE = re.compile(r"^([\d. ]{3})/([\d. ]{3})")
 _WX_WIND_PL_RE = re.compile(r"^c([\d. ]{3})s([\d. ]{3})")
 
 
+def finite(raw: str, default: float = 0.0) -> float:
+    """``raw`` as a number, or ``default``.  Text such as "nan" and "inf" is a float to Python
+    but cannot be stored (JSON has no such values), so it counts as not a number."""
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if math.isfinite(value) else default
+
+
+def clean_text(text: str) -> str:
+    """Text that can be stored: a zero byte (some radios send them in binary add-ons) is
+    replaced, keeping every other character where it was."""
+    return text.replace("\x00", "\ufffd") if "\x00" in text else text
+
+
 def _wx_num(raw: str) -> float | None:
     raw = raw.strip()
     if not raw or set(raw) <= {".", " "}:
         return None
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
         return None
+    return value if math.isfinite(value) else None
 
 
 def parse_weather(data: str, *, positionless: bool = False) -> tuple[dict[str, float] | None, str]:
@@ -335,10 +352,7 @@ def _parse_telemetry(pkt: AprsPacket, info: str) -> None:
         raise AprsError("malformed telemetry")
     analog: list[float] = []
     for raw in parts[1:6]:
-        try:
-            analog.append(float(raw))
-        except ValueError:
-            analog.append(0.0)
+        analog.append(finite(raw))
     bits, comment = "", ""
     if len(parts) > 6:
         tail = ",".join(parts[6:])

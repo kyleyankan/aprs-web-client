@@ -342,3 +342,14 @@ def test_storm_data() -> None:
 
     assert aprs.encode_storm("HC", 150, 200, 980, 90, 130, 160) == "/HC/150^200/0980>090&130%160"
     assert aprs.encode_storm("TS", 45) == "/TS/045"
+
+
+def test_values_that_cannot_be_stored_are_made_safe() -> None:
+    # "nan" and "inf" are numbers to Python but not to JSON: they count as not a number.
+    t = aprs.parse("N0CALL", "APRS", [], "T#056,nan,55,inf,-inf,1e999,00000000")
+    assert t.telemetry is not None and t.telemetry["analog"] == [0.0, 55.0, 0.0, 0.0, 0.0]
+    assert aprs.finite("12.5") == 12.5 and aprs.finite("NaN") == 0.0 and aprs.finite("x", -1) == -1
+    wx, _ = aprs.parse_weather("090/005g010tnanr000p000P000h50b10150")
+    assert wx is None or "temp_f" not in wx
+    # A zero byte is replaced in place, so everything after it keeps its position.
+    assert aprs.clean_text("4P\x00\x0f4T") == "4P\ufffd\x0f4T" and aprs.clean_text("plain") == "plain"

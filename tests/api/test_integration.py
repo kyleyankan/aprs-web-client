@@ -1,16 +1,34 @@
 """End-to-end: the app talks KISS to an in-test TNC; we drive it via the HTTP API."""
 
 import asyncio
+import io
+import time
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from PIL import Image
+from prometheus_client.parser import text_string_to_metric_families
+from sqlalchemy import func, select
 
 from app.core.config import Settings
+from app.core.db import utcnow
 from app.main import create_app
-from app.services import aprs, ax25, kiss
+from app.models import (
+    AppSetting,
+    Bulletin,
+    HeardCell,
+    HeardStation,
+    Message,
+    Packet,
+    Station,
+    TelemetryDef,
+    TrackPoint,
+)
+from app.services import aprs, ax25, heard, kiss, metrics
 from app.services.station import AprsStation
 from scripts.fake_tnc import encode_mic_e
 
@@ -678,6 +696,11 @@ async def test_two_tncs_rx_dedupe_and_tx_routing(env: tuple[httpx.AsyncClient, T
     by_name = {t["name"]: t for t in d["tncs"]}
     assert by_name["Main"]["rx_packets"] == 1 and by_name["RX only"]["rx_packets"] == 1
     assert by_name["Second"]["connected"] is False
+    # Two of the three connections picked: the packet both of them heard still counts once.
+    pair = (await client.get("/api/stats?hours=1&via=tnc1,rxonly")).json()
+    assert pair["packets"]["rx"] == 1 and pair["duplicates_dropped"] == 1
+    alone = (await client.get("/api/stats?hours=1&via=rxonly")).json()
+    assert alone["packets"]["rx"] == 1 and alone["duplicates_dropped"] == 0
     srv2.close()
     srv3.close()
 
@@ -900,6 +923,11 @@ async def test_aprs_is_connection(env: tuple[httpx.AsyncClient, TncStub, AprsSta
     everything = (await client.get("/api/stats?hours=1")).json()
     assert only_is["packets"]["rx"] == 2 and only_rf["packets"]["rx"] == 1
     assert everything["packets"]["rx"] == 2 and everything["duplicates_dropped"] == 1
+    # Airtime is the radio's: what came from the internet took none of the channel.
+    assert only_is["airtime"]["radio_connections"] == [] and only_is["airtime"]["rx_s"] == 0
+    assert only_is["direct_pct"] is None and only_is["heard_on_rf"] == []
+    assert everything["packets"]["rx_radio"] == 1 and only_rf["packets"]["rx_radio"] == 1
+    assert everything["airtime"]["rx_s"] == only_rf["airtime"]["rx_s"] > 0
     assert {
         p["via"] for p in (await client.get("/api/packets?via=is1")).json() if p["direction"] == "rx"
     } == {"is1"}
@@ -1302,6 +1330,24 @@ async def test_v1_api_lists_what_was_heard(env: tuple[httpx.AsyncClient, TncStub
     assert (await client.get("/api/v1/bulletins?kind=group")).json()["items"][0]["group"] == "WX"
     assert (await client.get("/api/v1/bulletins?group=wx")).json()["count"] == 1
 
+    # via= is part of the question, so the limit counts only what matches it.
+    for path in ("packets", "messages", "bulletins"):
+        assert (await client.get(f"/api/v1/{path}?via=nothing")).json()["count"] == 0, path
+        every = (
+            await client.get(f"/api/v1/{path}?direction=all" if path != "bulletins" else f"/api/v1/{path}")
+        ).json()
+        mine = (
+            await client.get(
+                f"/api/v1/{path}?via=tnc1,other" + ("&direction=all" if path != "bulletins" else "")
+            )
+        ).json()
+        heard = [i for i in every["items"] if i["via"] == "tnc1"]
+        assert mine["count"] == len(heard) > 0, path
+    assert (await client.get("/api/v1/packets?via=tnc1&limit=2")).json()["count"] == 2
+    assert (await client.get("/api/v1/packets?via=tnc&limit=2")).json()[
+        "count"
+    ] == 0  # a whole id, not a prefix
+
     pk = (await client.get("/api/v1/packets?source=FAR1")).json()
     assert pk["count"] == 1 and pk["items"][0]["raw"] == "FAR1>APRS,WIDE1-1*:=3000.00N/09000.00W-Far away"
     text = await client.get("/api/v1/packets?format=text&type=bulletin")
@@ -1359,3 +1405,669 @@ async def test_links_between_stations(env: tuple[httpx.AsyncClient, TncStub, Apr
     assert not by[("DIGI1", "W1AW")]["mine"]
     assert (await client.get("/api/v1/links?hours=1")).json()["count"] == 2
     assert (await client.get("/api/links?hours=1&via=nothing")).json()["count"] == 0
+
+
+async def test_packets_with_a_zero_byte_or_nan_are_still_saved(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation],
+) -> None:
+    client, stub, station = env
+    # What a Kenwood sends in a binary add-on, as it arrives from APRS-IS (text with zero bytes).
+    await station.handle_packet("K3XR-1", "4P1X1V", ["WIDE2-2"], "4P\x00\x0f4T\x00\x0f 146.580MHz", "tnc1")
+    await stub.send("W1TLM", "T#056,NaN,55,0,0,0,00000000")
+    await stub.send("W1TLM", ":W1TLM    :EQNS.0,nan,0,0,1,0")
+
+    async def saved() -> bool:
+        names = {s["name"] for s in (await client.get("/api/stations")).json()}
+        pk = (await client.get("/api/packets")).json()
+        return "W1TLM" in names and any(p["source"] == "K3XR-1" for p in pk)
+
+    await eventually(saved)
+    pk = next(p for p in (await client.get("/api/packets")).json() if p["source"] == "K3XR-1")
+    assert "\x00" not in pk["info"] and pk["info"].startswith("4P\ufffd")
+    tlm = (await client.get("/api/stations/W1TLM")).json()["telemetry"]
+    assert tlm["analog"] == [0.0, 55.0, 0.0, 0.0, 0.0]
+
+
+async def test_stats_count_every_packet_by_age(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    client, _, station = env
+    now = utcnow()
+    heard = (
+        (5.5, "tnc1", ""),
+        (5.5, "tnc1", "W3DIGI*,WIDE2-1"),
+        (95.5, "tnc1", ""),
+        (200, "tnc1", ""),  # outside a 3-hour window
+        (30, "gone", "WIDE1-1,qAR,IGATE"),  # not a radio connection: counted, but no airtime
+    )
+    async with station.sm() as s:
+        for minutes_ago, via, path in heard:
+            s.add(
+                Packet(
+                    ts=now - timedelta(minutes=minutes_ago),
+                    direction="rx",
+                    source=f"W{int(minutes_ago)}AW",
+                    dest="APRS",
+                    path=path,
+                    info="=4903.50N/07201.75W-Home",
+                    ptype="position",
+                    via=via,
+                )
+            )
+        # Far more old packets than new ones: the newest must not be the ones left out.
+        s.add_all(
+            Packet(
+                ts=now - timedelta(hours=30), direction="rx", source="OLD", dest="APRS", info=">x", via="tnc1"
+            )
+            for _ in range(300)
+        )
+        await s.commit()
+    d = (await client.get("/api/stats?hours=3")).json()
+    assert d["packets"]["rx"] == 4 and d["packets"]["rx_radio"] == 3
+    assert [b["rx"] for b in d["hourly"]] == [0, 1, 3] and [b["rx_radio"] for b in d["hourly"]] == [0, 1, 2]
+    assert d["minutes"][54]["rx"] == 2 and d["minutes"][29]["rx"] == 1 and d["minutes"][29]["air_s"] == 0
+    assert d["rates"]["rx_last_10m"] == 2 and d["stations_heard"] == 3
+    assert d["direct_pct"] == 66.7 and d["digipeated_pct"] == 33.3
+    assert d["top_digis"] == [{"call": "W3DIGI", "packets": 1}]
+    assert {x["call"] for x in d["heard_on_rf"]} == {"W5AW", "W95AW", "W3DIGI"}
+    # One 24-character position with no path: 0.3 s TX delay + 0.03 s tail + 42 bytes at 1200 baud.
+    one = 0.3 + 0.03 + 42 * 8 * 1.05 / 1200
+    assert d["airtime"]["rx_s"] == round(2 * one + one + 14 * 8 * 1.05 / 1200, 1)
+    week = (await client.get("/api/stats?hours=48")).json()
+    assert week["packets"]["rx"] == 305 and week["top_stations"][0] == {"call": "OLD", "packets": 300}
+    assert sum(b["rx"] for b in week["hourly"]) == 305 and week["hourly"][-1]["rx"] == 3
+
+
+async def test_what_has_gone_quiet_is_forgotten(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    client, _, station = env
+    cfg = (await client.get("/api/config")).json()
+    await client.put("/api/config", json=cfg | {"watch_calls": "WATCH*"})
+    now = utcnow()
+
+    def ago(days: float) -> dict[str, object]:
+        return {"last_heard": now - timedelta(days=days)}
+
+    async with station.sm() as s:
+        s.add_all(
+            [
+                Station(name="OLDSTN", kind="station", source="OLDSTN", **ago(40)),
+                Station(name="NEWSTN", kind="station", source="NEWSTN", **ago(10)),
+                Station(name="OLDOBJ", kind="object", source="W1AW", **ago(9)),
+                Station(name="NEWOBJ", kind="item", source="W1AW", **ago(2)),
+                Station(name="MINE", kind="object", source=station.mycall, local=True, **ago(90)),
+                Station(name="WATCHED", kind="station", source="WATCHED", **ago(90)),
+                Message(
+                    ts=now - timedelta(days=20),
+                    direction="ovh",
+                    source="A",
+                    addressee="B",
+                    peer="A",
+                    text="old",
+                ),
+                Message(
+                    ts=now - timedelta(days=2),
+                    direction="ovh",
+                    source="A",
+                    addressee="B",
+                    peer="A",
+                    text="new",
+                ),
+                Message(
+                    ts=now - timedelta(days=20),
+                    direction="in",
+                    source="A",
+                    addressee="ME",
+                    peer="A",
+                    text="to me",
+                ),
+                Bulletin(source="W1AW", bln_id="1", text="stale", **ago(20)),
+                Bulletin(source="W1AW", bln_id="2", text="fresh", **ago(1)),
+                Bulletin(source=station.mycall, bln_id="3", text="mine", local=True, **ago(20)),
+                TelemetryDef(station="OLDSTN", parm=["Volts"]),
+            ]
+        )
+        await s.flush()
+        old_id = (await s.execute(select(Station.id).where(Station.name == "OLDSTN"))).scalar_one()
+        s.add(TrackPoint(station_id=old_id, ts=now, lat=1.0, lon=2.0))
+        await s.commit()
+
+    # The page asks only for what was heard lately; your own things always come along.
+    names = {x["name"] for x in (await client.get("/api/stations?hours=72")).json()}
+    assert names == {"NEWOBJ", "MINE"}
+
+    await station._prune(utcnow())
+    async with station.sm() as s:
+        left = set((await s.execute(select(Station.name))).scalars())
+        assert left == {"NEWSTN", "NEWOBJ", "MINE", "WATCHED"}
+        assert set((await s.execute(select(Message.text))).scalars()) == {"new", "to me"}
+        assert set((await s.execute(select(Bulletin.text))).scalars()) == {"fresh", "mine"}
+        assert (await s.execute(select(func.count()).select_from(TrackPoint))).scalar_one() == 0
+        assert (await s.execute(select(func.count()).select_from(TelemetryDef))).scalar_one() == 0
+
+
+async def test_a_radio_that_goes_quiet_is_reported(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation],
+) -> None:
+    client, _, station = env
+    now = utcnow()
+
+    def heard(minutes_ago: float, source: str = "W1AW", path: str = "") -> Packet:
+        ts = now - timedelta(minutes=minutes_ago)
+        return Packet(ts=ts, direction="rx", source=source, dest="APRS", path=path, info=">x", via="tnc1")
+
+    async def check() -> list[dict[str, str]]:
+        station.tncs["tnc1"].connected_since = time.time() - 5 * 3600
+        await station._check_health(utcnow())
+        return station.health
+
+    assert await check() == []  # nothing known about this radio yet: nothing to compare with
+    # A day and a half at 20 packets an hour: one earlier day to compare with is too few.
+    async with station.sm() as s:
+        s.add_all(heard(181 + 3 * i) for i in range(700))
+        await s.commit()
+    assert await check() == []
+    # Three days of it, then three hours of silence.
+    async with station.sm() as s:
+        s.add_all(heard(181 + 3 * i) for i in range(700, 1500))
+        await s.commit()
+    quiet = await check()
+    assert [(w["kind"], w["conn"]) for w in quiet] == [("quiet", "tnc1")]
+    assert "0 packets heard in the last 3 hours" in quiet[0]["text"]
+    assert "about 20 an hour is usual at this time of day" in quiet[0]["text"]
+    status = (await client.get("/api/status")).json()
+    assert status["warnings"][0]["kind"] == "quiet" and status["tncs"][0]["quiet"] == quiet[0]["text"]
+    await check()  # still quiet: told once, not every five minutes
+    alerts = [a for a in (await client.get("/api/alerts")).json() if a["kind"] == "quiet"]
+    assert len(alerts) == 1 and alerts[0]["text"] == quiet[0]["text"][:255]
+    # Right after a reconnect it is too soon to say it has recovered.
+    station.tncs["tnc1"].connected_since = time.time() - 60
+    await station._check_health(utcnow())
+    assert [w["kind"] for w in station.health] == ["quiet"]
+    # It hears things again.
+    async with station.sm() as s:
+        s.add_all(heard(i) for i in range(1, 40))
+        await s.commit()
+    assert await check() == []
+    assert (await client.get("/api/status")).json()["warnings"] == []
+
+
+async def test_a_radio_that_falls_silent_for_a_day_is_reported(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation],
+) -> None:
+    _, _, station = env
+    now = utcnow()
+    # 150 packets between 40 and 30 hours ago, then nothing: too little history to say what is
+    # usual at this hour, but a day of silence after real traffic speaks for itself.
+    async with station.sm() as s:
+        for i in range(150):
+            ts = now - timedelta(hours=40) + timedelta(minutes=4 * i)
+            s.add(Packet(ts=ts, direction="rx", source="W1AW", dest="APRS", info=">x", via="tnc1"))
+        await s.commit()
+    station.tncs["tnc1"].connected_since = time.time() - 2 * 3600
+    await station._check_health(utcnow())
+    assert station.health == []  # connected two hours: a restart must not make it look silent
+    station.tncs["tnc1"].connected_since = time.time() - 5 * 3600
+    await station._check_health(utcnow())
+    assert len(station.health) == 1 and "has heard nothing for 30 hours" in station.health[0]["text"]
+    assert "it heard 150 earlier in the week" in station.health[0]["text"]
+
+
+async def test_a_radio_that_is_always_quiet_at_night_is_not_reported(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation],
+) -> None:
+    _, _, station = env
+    now = utcnow()
+    # Busy for twelve hours of each day, silent for the other twelve, and "now" is in the
+    # silent half: the same hours on earlier days were silent too.
+    async with station.sm() as s:
+        for day in range(1, 4):
+            for i in range(240):  # every 3 minutes for 12 hours, starting 6 hours from "now"
+                ts = now - timedelta(days=day) + timedelta(hours=6, minutes=3 * i)
+                s.add(Packet(ts=ts, direction="rx", source="W1AW", dest="APRS", info=">x", via="tnc1"))
+        await s.commit()
+    station.tncs["tnc1"].connected_since = time.time() - 5 * 3600
+    await station._check_health(utcnow())
+    assert station.health == []
+
+
+async def test_a_minimum_and_unrepeated_transmissions_are_reported(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation],
+) -> None:
+    client, _, station = env
+    cfg = (await client.get("/api/config")).json()
+    cfg["tncs"][0]["expect_per_hour"] = 10
+    assert (await client.put("/api/config", json=cfg)).status_code == 200
+    now = utcnow()
+
+    async def check() -> dict[str, str]:
+        station.tncs["tnc1"].connected_since = time.time() - 5 * 3600
+        await station._check_health(utcnow())
+        return {w["kind"]: w["text"] for w in station.health}
+
+    # No history at all, but the operator said what to expect.
+    assert "at least 10 an hour is expected" in (await check())["quiet"]
+
+    def sent(minutes_ago: float, path: str) -> Packet:
+        ts = now - timedelta(minutes=minutes_ago)
+        return Packet(
+            ts=ts, direction="tx", source=station.mycall, dest="APZWEB", path=path, info=">x", via="tnc1"
+        )
+
+    async with station.sm() as s:
+        s.add_all(sent(10 * i, "") for i in range(1, 9))  # no path asked for: nobody should repeat these
+        s.add_all(sent(10 * i, "WIDE1-1") for i in range(1, 6))
+        await s.commit()
+    assert "unheard" not in await check()  # five with a path is too few to judge
+    async with station.sm() as s:
+        s.add(sent(3, "WIDE1-1,WIDE2-1"))
+        await s.commit()
+    assert "none of the 6 packets" in (await check())["unheard"]
+    async with station.sm() as s:
+        s.add(
+            Packet(
+                ts=now,
+                direction="rx",
+                source=station.mycall,
+                dest="APZWEB",
+                path="W3DIGI*,WIDE2-1",
+                info=">x",
+                via="tnc1",
+            )
+        )
+        await s.commit()
+    assert "unheard" not in await check()
+
+
+async def test_status_carries_the_page_build(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    from app.main import page_build
+
+    client, _, _ = env
+    build = (await client.get("/api/status")).json()["build"]
+    assert len(build) == 12 and build == page_build()  # the same until a page file changes
+    # Asking for one callsign under any SSID: how the page checks an addressee was ever heard.
+    assert (await client.get("/api/stations?call=W1AW")).json() == []
+    assert (await client.get("/api/stations?call=bad-call")).status_code == 422
+
+
+async def test_changing_callsign_gives_up_the_old_one(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation],
+) -> None:
+    client, stub, station = env
+    old = station.mycall
+    cfg = (await client.get("/api/config")).json()
+    cfg |= {"beacon_lat": 40.0, "beacon_lon": -75.0}
+    await client.put("/api/config", json=cfg)
+    assert (await client.post("/api/beacon")).status_code == 200  # marks our own station
+    await stub.next_tx()
+    assert (await client.get(f"/api/stations/{old}")).json()["local"] is True
+    r = await client.put("/api/config", json=cfg | {"mycall": "N0TEST-9"})
+    assert r.status_code == 200 and (await client.get("/api/status")).json()["mycall"] == "N0TEST-9"
+    assert (await client.get(f"/api/stations/{old}")).json()["local"] is False
+
+
+async def test_heard_log_counts_what_the_radio_heard_and_missed(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation],
+) -> None:
+    client, stub, station = env
+    cfg = (await client.get("/api/config")).json()
+    assert cfg["tncs"][0]["band"] == "auto" and cfg["tncs"][0]["range_km"] == 150
+    await client.put("/api/config", json=cfg | {"beacon_lat": 40.0, "beacon_lon": -75.0})
+    radio = station.cfg.tncs[0].id
+
+    # Heard on the radio: one station direct, one through a digipeater that stays where it is.
+    await stub.send_path("D1DD-1", "!4012.00N/07500.00W#digi", [])
+    await stub.send_path("A1AA-9", "!4003.00N/07500.00W>near", ["WIDE1-1"])
+    await stub.send_path("B1BB-9", "!4030.00N/07500.00W>far", ["D1DD-1*", "WIDE2-1"])
+
+    async def logged() -> bool:
+        async with station.sm() as s:
+            return (await s.execute(select(func.count()).select_from(Packet))).scalar() == 3
+
+    await eventually(logged)
+    # From the internet: an iGate heard A1AA-9 again from the same place (not heard here), a
+    # station far beyond this radio's range, and one that never was on the air.
+    now = utcnow()
+    async with station.sm() as s:
+        for source, path, info in (
+            ("A1AA-9", "WIDE1-1,qAR,IG1AA-10", "!4003.00N/07500.00W>near again"),
+            ("C1CC-9", "WIDE1-1,qAR,IG1AA-10", "!4300.00N/07500.00W>333 km away"),
+            ("E1EE", "TCPIP*,qAC,T2TEST", "!4003.00N/07500.00W-internet only"),
+        ):
+            s.add(
+                Packet(
+                    ts=now,
+                    direction="rx",
+                    source=source,
+                    dest="APRS",
+                    path=path,
+                    info=info,
+                    ptype="position",
+                    via="is1",
+                )
+            )
+        await s.commit()
+
+    assert (await client.get("/api/heard")).json()["totals"]["stations"] == 0  # nothing counted yet
+    later = utcnow() + timedelta(minutes=10)
+    async with station.sm() as s:
+        while await heard.advance(
+            s,
+            station._heard,
+            now=later,
+            radios=station.radio_bands(),
+            mycall=station.mycall,
+            me=station.location(),
+        ):
+            pass
+    async with station.sm() as s:  # a second pass over the same stretch of the log adds nothing
+        assert not await heard.advance(
+            s,
+            station._heard,
+            now=later,
+            radios=station.radio_bands(),
+            mycall=station.mycall,
+            me=station.location(),
+        )
+        assert (await s.execute(select(func.sum(HeardStation.direct)))).scalar() == 2
+
+    d = (await client.get("/api/heard")).json()
+    assert d["conn"] == radio and d["connections"][0]["band"] == "packet" and d["located"]
+    by = {x["call"]: x for x in d["stations"]}
+    assert set(by) == {"A1AA-9", "D1DD-1"}
+    assert (by["A1AA-9"]["direct"], by["A1AA-9"]["missed"], by["A1AA-9"]["share_pct"]) == (1, 1, 50.0)
+    assert by["A1AA-9"]["km"] == pytest.approx(5.6, abs=0.1) and by["A1AA-9"]["bearing"] == "N"
+    assert (by["D1DD-1"]["direct"], by["D1DD-1"]["relayed"]) == (1, 1) and not by["D1DD-1"]["doubtful"]
+    assert d["totals"] == {
+        "stations": 2, "heard": 3, "direct": 2, "relayed": 1,
+        "furthest": {"call": "D1DD-1", "km": pytest.approx(22.2, abs=0.1)}, "never_heard": 0,
+        # The furthest packet: straight from its sender, and passed on by a digipeater.
+        "furthest_direct": {"call": "D1DD-1", "km": pytest.approx(22.2, abs=0.1)},
+        "furthest_relayed": {"call": "B1BB-9", "km": pytest.approx(55.6, abs=0.1)},
+    }  # fmt: skip
+
+    # A heard log from before relayed distances were kept reads them from the packet log, once.
+    async with station.sm() as s:
+        await s.delete(await s.get(AppSetting, heard.RELAYS_KEY))
+        for st in (await s.execute(select(HeardStation))).scalars():
+            st.relay_far_km = None
+        await s.commit()
+    assert (await client.get("/api/heard")).json()["totals"]["furthest_relayed"] is None
+    async with station.sm() as s:
+        await heard.advance(
+            s,
+            station._heard,
+            now=later,
+            radios=station.radio_bands(),
+            mycall=station.mycall,
+            me=station.location(),
+        )
+        assert (await s.get(AppSetting, heard.RELAYS_KEY)) is not None
+        assert (await s.execute(select(func.sum(HeardStation.direct)))).scalar() == 2  # counts untouched
+    d = (await client.get("/api/heard")).json()
+    assert d["totals"]["furthest_relayed"] == {"call": "B1BB-9", "km": pytest.approx(55.6, abs=0.1)}
+    rings = {(r["from_km"], r["to_km"]): r for r in d["rings"]}
+    assert (rings[(5, 10)]["heard"], rings[(5, 10)]["missed"], rings[(5, 10)]["share_pct"]) == (1, 1, 50.0)
+    assert (rings[(20, 40)]["heard"], rings[(40, 80)]["missed"], rings[(40, 80)]["share_pct"]) == (2, 1, 0.0)
+    assert sum(r["missed"] for r in d["rings"]) == 2  # C1CC-9 is past the 150 km this radio is good for
+
+    box = {"conn": radio, "west": -76, "south": 39, "east": -74, "north": 44}
+    cells = (await client.get("/api/heard/cells", params=box)).json()
+    assert cells["size_deg"] == 0.01 and not cells["truncated"] and cells["max_heard"] == 2
+    got = {(c[0], c[1]): c for c in cells["cells"]}
+    near, digi, far = heard.cell_of(40.05, -75.0), heard.cell_of(40.2, -75.0), heard.cell_of(40.5, -75.0)
+    assert set(got) == {near, digi, far}
+    assert got[near][2:4] == [1, 1] and got[digi][2:4] == [2, 0] and got[far][2:4] == [0, 1]
+    assert got[far][4] is None and abs(got[digi][4] - now.timestamp()) < 30
+    merged = (await client.get("/api/heard/cells", params=box | {"step": 100})).json()
+    assert sorted(c[2:4] for c in merged["cells"]) == [[3, 2]] and merged["size_deg"] == 1.0
+    assert (await client.get("/api/heard/cells", params=box | {"step": 3})).status_code == 422
+    assert (await client.get("/api/heard", params={"conn": "nope"})).status_code == 404
+
+    # A wider limit lets the distant station count as missed; nothing else changes.
+    cfg = (await client.get("/api/config")).json()
+    await client.put("/api/config", json=cfg | {"tncs": [cfg["tncs"][0] | {"range_km": 500, "band": "lora"}]})
+    wide = (await client.get("/api/heard")).json()
+    assert wide["band"] == "lora" and sum(r["missed"] for r in wide["rings"]) == 3
+    assert len((await client.get("/api/heard/cells", params=box)).json()["cells"]) == 4
+
+    # Clean-up forgets a radio that has been removed, and nothing else.
+    await station._prune(utcnow())
+    async with station.sm() as s:
+        assert (await s.execute(select(func.count()).select_from(HeardCell))).scalar() == 4
+    station.cfg.tncs[0].id = "other"
+    await station._prune(utcnow())
+    async with station.sm() as s:
+        assert (await s.execute(select(func.count()).select_from(HeardCell))).scalar() == 0
+        assert (await s.execute(select(func.count()).select_from(HeardStation))).scalar() == 0
+
+
+def metric(text: str, name: str, /, **labels: str) -> float:
+    """One value from the /metrics page, read with Prometheus's own parser."""
+    found = [
+        s.value
+        for family in text_string_to_metric_families(text)
+        for s in family.samples
+        if s.name == name and all(s.labels.get(k) == v for k, v in labels.items())
+    ]
+    assert len(found) == 1, (name, labels, found)
+    return float(found[0])
+
+
+async def test_metrics_for_prometheus(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, stub, station = env
+    cfg = (await client.get("/api/config")).json()
+    await client.put("/api/config", json=cfg | {"beacon_lat": 40.0, "beacon_lon": -75.0})
+    radio = station.cfg.tncs[0]
+
+    r = await client.get("/metrics")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "text/plain; version=0.0.4; charset=utf-8"
+    assert metric(r.text, "aprs_build_info", callsign="N0TEST-5") == 1
+    assert metric(r.text, "aprs_connection_info", conn=radio.id, kind="kiss", band="packet") == 1
+    assert metric(r.text, "aprs_connection_up", conn=radio.id, name=radio.name) == 1
+    assert metric(r.text, "aprs_transmit_enabled") == 1 and metric(r.text, "aprs_database_up") == 1
+    assert metric(r.text, "aprs_radio_quiet", conn=radio.id) == 0 and metric(r.text, "aprs_unrepeated") == 0
+    # Every series is there from the start, at zero, so the first packet shows as an increase.
+    assert metric(r.text, "aprs_packets_received_total", conn=radio.id, type="position") == 0
+    assert metric(r.text, "aprs_packets_sent_total", conn=radio.id, type="message") == 0
+    assert metric(r.text, "aprs_airtime_seconds_total", conn=radio.id, direction="rx") == 0
+    assert metric(r.text, "aprs_connection_stations_heard", conn=radio.id, window="1h") == 0
+    assert "aprs_connection_last_packet_timestamp_seconds" not in r.text  # it has heard nothing yet
+
+    # Two packets heard (one of them a second time on the same radio), one message sent.
+    await stub.send_path("A1AA-9", "!4003.00N/07500.00W>near", ["WIDE1-1"])
+    await stub.send_path("A1AA-9", "!4003.10N/07500.00W>near", ["WIDE1-1"])
+    await stub.send_path("B1BB", ">On the air", [])
+
+    async def logged() -> bool:
+        async with station.sm() as s:
+            return (await s.execute(select(func.count()).select_from(Packet))).scalar() == 3
+
+    await eventually(logged)
+    assert (await client.post("/api/messages", json={"to": "A1AA-9", "text": "Hello"})).status_code == 201
+    sent = await stub.next_tx()
+    assert sent.type == "message"
+
+    text = (await client.get("/metrics")).text
+    assert metric(text, "aprs_packets_received_total", conn=radio.id, type="position") == 2
+    assert metric(text, "aprs_packets_received_total", conn=radio.id, type="status") == 1
+    assert metric(text, "aprs_packets_received_total", conn=radio.id, type="weather") == 0
+    assert metric(text, "aprs_packets_sent_total", conn=radio.id, type="message") == 1
+    assert metric(text, "aprs_packets_duplicate_total", conn=radio.id) == 0
+    assert metric(text, "aprs_connection_frames_received_total", conn=radio.id) == 3
+    assert metric(text, "aprs_connection_frames_sent_total", conn=radio.id) == 1
+    # Airtime is the Stats page's estimate: at 1200 baud a short packet is around half a second.
+    heard_s = metric(text, "aprs_airtime_seconds_total", conn=radio.id, direction="rx")
+    sent_s = metric(text, "aprs_airtime_seconds_total", conn=radio.id, direction="tx")
+    assert 1.2 < heard_s < 2.4 and 0.4 < sent_s < 1.0
+    assert time.time() - metric(text, "aprs_connection_last_packet_timestamp_seconds", conn=radio.id) < 30
+    # What comes from the database is read at most every half minute: still the first answer.
+    assert metric(text, "aprs_connection_stations_heard", conn=radio.id, window="1h") == 0
+
+    # The heard log: 5 packets heard direct and 2 relayed, 1 missed, all 5 to 6 km away.
+    month = heard.month_of(utcnow())
+    lat_i, lon_i = heard.cell_of(40.05, -75.0)
+    async with station.sm() as s:
+        s.add(
+            HeardStation(conn=radio.id, month=month, call="A1AA-9", direct=5, relayed=2, missed=1, far_km=5.6)
+        )
+        # Two more whose packets a digipeater passed on: one believably far, one impossibly far.
+        s.add(HeardStation(conn=radio.id, month=month, call="B1BB-9", missed=4, relay_far_km=88.4))
+        s.add(HeardStation(conn=radio.id, month=month, call="X9XX", relay_far_km=7000.0))
+        s.add(HeardCell(conn=radio.id, month=month, lat_i=lat_i, lon_i=lon_i, heard=7, missed=1))
+        await s.commit()
+    station.metrics._db_at = None  # as if half a minute had passed
+    text = (await client.get("/metrics")).text
+    assert metric(text, "aprs_connection_stations_heard", conn=radio.id, window="1h") == 2
+    assert metric(text, "aprs_connection_stations_heard", conn=radio.id, window="24h") == 2
+    assert metric(text, "aprs_stations_heard", kind="station", window="1h") == 2
+    assert metric(text, "aprs_stations_known", kind="station") >= 2
+    assert metric(text, "aprs_stations_known", kind="object") == 0
+    outgoing = [
+        s.value
+        for family in text_string_to_metric_families(text)
+        for s in family.samples
+        if s.name == "aprs_messages" and s.labels["direction"] == "out"
+    ]
+    assert sum(outgoing) == 1  # whichever state the one message sent is in by now
+    assert metric(text, "aprs_messages_unread") == 0
+    assert metric(text, "aprs_heard_packets_total", conn=radio.id, how="direct") == 5
+    assert metric(text, "aprs_heard_packets_total", conn=radio.id, how="relayed") == 2
+    assert metric(text, "aprs_heard_stations", conn=radio.id) == 1
+    assert metric(text, "aprs_heard_furthest_meters", conn=radio.id) == 5600
+    assert metric(text, "aprs_heard_furthest_packet_meters", conn=radio.id, how="direct") == 5600
+    assert metric(text, "aprs_heard_furthest_packet_meters", conn=radio.id, how="relayed") == 88400
+    assert (
+        metric(text, "aprs_heard_distance_packets_total", conn=radio.id, ring_km="05-10", result="heard") == 7
+    )
+    assert (
+        metric(text, "aprs_heard_distance_packets_total", conn=radio.id, ring_km="05-10", result="missed")
+        == 1
+    )
+    assert (
+        metric(text, "aprs_heard_distance_packets_total", conn=radio.id, ring_km="00-05", result="heard") == 0
+    )
+    assert (
+        metric(text, "aprs_heard_distance_packets_total", conn=radio.id, ring_km="80-150", result="missed")
+        == 0
+    )
+
+    # A warning shows as 1, and turning transmit off shows too.
+    station.health = [{"kind": "quiet", "conn": radio.id, "name": radio.name, "text": "quiet", "since": ""}]
+    await client.post("/api/tx", json={"enabled": False})
+    text = (await client.get("/metrics")).text
+    assert metric(text, "aprs_radio_quiet", conn=radio.id) == 1
+    assert metric(text, "aprs_transmit_enabled") == 0 and metric(text, "aprs_transmit_paused") == 1
+
+    # If the database cannot be read, the counts kept in memory are still served.
+    async def unreachable(*_: object) -> list[metrics.Family]:
+        raise OSError("the database is not answering")
+
+    station.metrics._db_at = None
+    with monkeypatch.context() as patched:
+        patched.setattr(metrics, "_from_database", unreachable)
+        r = await client.get("/metrics")
+    assert r.status_code == 200 and metric(r.text, "aprs_database_up") == 0
+    assert metric(r.text, "aprs_packets_received_total", conn=radio.id, type="position") == 2
+    assert (
+        metric(r.text, "aprs_heard_packets_total", conn=radio.id, how="direct") == 5
+    )  # the last figures read
+
+    # With API_KEY set the page needs it; Prometheus sends it as a bearer token.
+    station.settings.api_key = "s3cret"
+    r = await client.get("/metrics")
+    assert r.status_code == 401 and r.headers["www-authenticate"] == "Bearer"
+    assert (await client.get("/metrics", headers={"Authorization": "Bearer wrong"})).status_code == 401
+    assert (await client.get("/metrics", headers={"Authorization": "Bearer s3cret"})).status_code == 200
+    assert (await client.get("/metrics", headers={"X-API-Key": "s3cret"})).status_code == 200
+    assert (await client.get("/metrics?key=s3cret")).status_code == 200
+    assert (await client.get("/api/v1", headers={"Authorization": "Bearer s3cret"})).status_code == 200
+
+
+async def test_v1_heat_map_picture(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    client, _, station = env
+    radio = station.cfg.tncs[0]
+    url = "/api/v1/heard/heatmap.png"
+
+    def opened(r: httpx.Response) -> Image.Image:
+        assert r.status_code == 200 and r.headers["content-type"] == "image/png", r.text
+        img = Image.open(io.BytesIO(r.content))
+        img.load()
+        return img
+
+    # Nothing heard and no position yet: still a picture, of the whole world, over the first map.
+    first = await client.get(url)
+    assert opened(first).size == (1200, 800) and opened(first).mode == "RGB"
+    assert "max-age" in first.headers["cache-control"]
+    assert url in (await client.get("/api/v1")).json()["endpoints"].values()
+
+    # Two squares heard this month about 45 km apart, and one heard only some months ago.
+    month = heard.month_of(utcnow())
+    lat_i, lon_i = heard.cell_of(40.055, -74.995)
+    async with station.sm() as s:
+        s.add(HeardCell(conn=radio.id, month=month, lat_i=lat_i, lon_i=lon_i, heard=7, missed=1))
+        s.add(HeardCell(conn=radio.id, month=month, lat_i=lat_i + 30, lon_i=lon_i + 40, heard=2))
+        s.add(HeardCell(conn=radio.id, month=month - 4, lat_i=lat_i - 30, lon_i=lon_i, heard=9))
+        s.add(HeardCell(conn="other", month=month, lat_i=lat_i, lon_i=lon_i - 40, heard=9))
+        await s.commit()
+    bare = {"map": "none", "legend": "false", "home": "false", "width": 400, "height": 300}
+
+    # With no area given the picture fits everything this radio has heard.
+    img = opened(await client.get(url, params=bare))
+    assert img.size == (400, 300) and img.mode == "RGBA"
+    box = img.getchannel("A").getbbox()
+    assert box is not None and box[0] > 0 and box[1] > 0 and box[2] < 400 and box[3] < 300
+
+    # Centred on a square, the heat is in the middle and nowhere else.
+    here = {**bare, "center": "40.055,-74.995", "zoom": 12}
+    alpha = opened(await client.get(url, params=here)).getchannel("A")
+    assert alpha.getpixel((200, 150)) > 200 and alpha.getpixel((5, 5)) == 0
+    assert opened(await client.get(url, params={**here, "conn": radio.id})).getchannel("A").getbbox()
+    # Looking back one month leaves out what was heard earlier; everything kept includes it.
+    old = {**bare, "center": "39.755,-74.995", "zoom": 12}
+    assert opened(await client.get(url, params=old)).getchannel("A").getpixel((200, 150)) > 200
+    assert (
+        opened(await client.get(url, params={**old, "months": 1})).getchannel("A").getpixel((200, 150)) == 0
+    )
+    # Another radio's squares are not this one's.
+    west = {**bare, "center": "40.055,-75.395", "zoom": 12}
+    assert opened(await client.get(url, params=west)).getchannel("A").getbbox() is None
+
+    # An area, over a map: tiles the station has are drawn, and the heat goes on top.
+    tiles = client._transport.app.state.tiles  # type: ignore[attr-defined]
+    area = {"bbox": "-75.2,39.9,-74.8,40.2", "width": 600, "height": 400, "legend": "false", "home": "false"}
+    flat = opened(await client.get(url, params={**area, "map": "usgs-topo", "theme": "light"}))
+    assert flat.mode == "RGB" and flat.getpixel((2, 2)) == flat.getpixel((597, 2))  # no tiles: an empty map
+    assert flat.getpixel((2, 2)) != flat.getpixel((304, 196))  # the square heard, in the middle
+    green = io.BytesIO()
+    Image.new("RGB", (256, 256), (0, 160, 0)).save(green, "PNG")
+    await asyncio.to_thread(
+        tiles.stores["usgs-topo"].put_many,
+        [(10, x, y, green.getvalue()) for x in range(296, 301) for y in range(385, 390)],
+    )
+    mapped = opened(await client.get(url, params={**area, "map": "usgs-topo", "theme": "light"}))
+    r, g, b = mapped.getpixel((2, 2))  # type: ignore[misc]
+    assert g > r and g > b and (r, g, b) != flat.getpixel((2, 2))
+    assert opened(await client.get(url, params={**area, "theme": "dark"})).size == (600, 400)
+    with_labels = opened(await client.get(url, params={"bbox": area["bbox"], "width": 600, "height": 400}))
+    assert with_labels.tobytes() != opened(await client.get(url, params={**area, "theme": "dark"})).tobytes()
+
+    # What it will not draw.
+    assert (await client.get(url, params={"conn": "nope"})).status_code == 404
+    for bad in (
+        {"map": "osm"},
+        {"bbox": "1,2,3"},
+        {"bbox": "-70,40,-75,41"},
+        {"center": "91,0"},
+        {"center": "north"},
+        {"width": 50},
+        {"height": 5000},
+        {"zoom": 30},
+        {"theme": "pink"},
+        {"months": -1},
+    ):
+        assert (await client.get(url, params=bad)).status_code == 422, bad
+
+    station.settings.api_key = "s3cret"
+    assert (await client.get(url)).status_code == 401
+    assert opened(await client.get(url, params={**bare, "key": "s3cret"})).size == (400, 300)

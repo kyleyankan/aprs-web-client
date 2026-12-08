@@ -97,7 +97,8 @@ a real TNC on the same port.
 | [Configuration](docs/configuration.md) | `.env` settings, the Settings page, connections, APRS-IS |
 | [Offline maps](docs/offline-maps.md) | Saving map tiles, sources, your own tiles |
 | [Running it on a server](docs/server-deployment.md) | Data folders, updating, backups, keeping it private |
-| [API](docs/api.md) | The read-only API for other programs: stations, objects, messages, bulletins, packets |
+| [API](docs/api.md) | The read-only API for other programs: stations, objects, messages, bulletins, packets, and the heat map as a picture |
+| [Metrics](docs/metrics.md) | The `/metrics` page for Prometheus and Grafana: what it holds, how to scrape it, a ready-made dashboard, queries and alerts |
 | [API handoff](docs/api-handoff.md) | A briefing for whoever builds the next tool on that API: sample answers, recipes, pitfalls |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems and how to check them |
 | [Development](docs/development.md) | Code layout, tests, migrations |

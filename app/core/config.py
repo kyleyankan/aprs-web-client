@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     message_retry_seconds: int = 30
     message_max_tries: int = 5
     packet_retention_days: int = 7
+    # Forget what has gone quiet: stations, and objects and items, not heard for this many days,
+    # and messages between other stations and other stations' bulletins older than this.
+    # 0 = keep forever. Your own station, objects, bulletins and conversations are always kept.
+    station_retention_days: int = 30
+    object_retention_days: int = 7
+    overheard_retention_days: int = 14
+    # The heard log (which stations and places each radio hears, by month). 0 = keep forever.
+    heard_retention_days: int = 0
 
     # Airtime estimates on the Stats page (the TNC doesn't report real airtime).
     airtime_baud: int = 1200

@@ -33,6 +33,11 @@ def parse_line(line: str) -> tuple[str, str, list[str], str] | None:
     return m.group(1).upper(), m.group(2).upper(), [p for p in m.group(3).split(",") if p], m.group(4)
 
 
+def _one_line(exc: BaseException) -> str:
+    text = " ".join(str(exc).split())
+    return f"{exc.__class__.__name__}: {text[:300]}"
+
+
 class AprsIsClient:
     """Same surface as ``KissTncClient`` so the station treats both alike."""
 
@@ -132,8 +137,10 @@ class AprsIsClient:
             self.frames_in += 1
             try:
                 await self._on_packet(*parsed)
-            except Exception:
-                log.exception("Error handling APRS-IS packet")
+            except Exception as exc:
+                # One line naming the packet; the full traceback only when debugging.
+                log.error("Could not handle APRS-IS packet %r: %s", line[:160], _one_line(exc))
+                log.debug("Traceback for the packet above", exc_info=True)
 
     async def _safe_status(self, up: bool) -> None:
         try:

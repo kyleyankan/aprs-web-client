@@ -31,6 +31,25 @@ docker compose logs --tail 100 web
 - Check the **Sources** menu in the header hasn't filtered everything out.
 - Check the age filter on the map.
 
+## A radio has gone quiet
+
+The header shows **⚠ … quiet** when a radio that is connected hears far less than is usual for
+it, or nothing at all for a day. The TNC connection is fine; the problem is before it:
+
+- The antenna or its cable. A radio that still hears stations a street away but nothing from the
+  digipeaters has usually lost its antenna.
+- The audio level into the TNC. Too high or too low and packets are heard but not decoded.
+- The radio's frequency, squelch (leave it open for packet) and power.
+- The busiest station you used to hear may itself be off the air. The Stats page lists who you
+  hear directly.
+
+**Heard by radio** on the Stats page shows what changed: the share of packets heard at each
+distance, and the nearest stations the radio no longer receives. Note that packets stop being
+counted as missed once a radio has heard nothing at all for two hours, so a radio that is
+completely dead shows no new misses.
+
+If the quiet is expected, **Hide** puts the warning away.
+
 ## It won't transmit
 
 Work down this list:
@@ -70,7 +89,8 @@ server pool (see [Configuration](configuration.md#connections)).
 
 ## An update doesn't seem to have changed anything
 
-Reload the page. If it still looks old, do a hard reload (Ctrl+Shift+R, or Cmd+Shift+R on a Mac);
+A page that was open during the update shows a **Reload** bar at the top; use it. Otherwise
+reload the page. If it still looks old, do a hard reload (Ctrl+Shift+R, or Cmd+Shift+R on a Mac);
 on a phone, close the tab and open it again.
 
 ## Everything is transmitted twice

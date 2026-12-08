@@ -42,6 +42,15 @@
   <div class="banner warn" id="tx-banner" hidden>
     Transmit is disabled until you set your callsign in <a href="#" data-goto="settings">Settings</a>. You can still receive.
   </div>
+  <div class="banner info" id="update-banner" hidden>
+    The app has been updated since this page was opened.
+    <button type="button" id="update-reload">Reload to get the new version</button>
+  </div>
+  <div class="banner warn" id="health-banner" hidden>
+    <span id="health-text"></span>
+    <a href="#" data-goto="stats">Details</a>
+    <button type="button" class="link" id="health-hide" title="Hide until it happens again">Hide</button>
+  </div>
   <div class="banner off" id="tx-off-banner" hidden>
     <strong>Transmit is OFF.</strong> Nothing will be sent: no messages, acks, retries, objects or bulletins.
     Queued items wait and resume when you turn TX back on.
@@ -96,10 +105,24 @@
             <select id="links-hours" title="How far back to look for links">
               <option value="1">1 h</option><option value="6">6 h</option><option value="24" selected>24 h</option><option value="72">3 d</option>
             </select><span id="links-note" class="muted"></span></label>
+          <label class="map-toggle" title="Where a radio of yours really hears from. Each square is coloured by the packets that radio received from transmitters there: the sender when heard direct, the digipeater when it was relayed. Grey = packets were sent from there (an iGate reported them) and this radio heard none."><input type="checkbox" id="show-heard"> Heard from
+            <select id="heard-conn" title="Which radio"></select></label>
+          <div class="map-toggle" id="heard-opts" hidden>
+            <select id="heard-mode" title="What the colour shows. Heat map: everywhere this radio has ever heard from, as a smooth glow that is stronger where more packets came from.">
+              <option value="share">Share heard</option><option value="count">How often</option><option value="recent">How recently</option><option value="heat">Heat map</option>
+            </select>
+            <select id="heard-months" title="How far back">
+              <option value="1">this month</option><option value="3">3 months</option><option value="12" selected>12 months</option><option value="0">all kept</option>
+            </select><span id="heard-note" class="muted"></span></div>
           <label class="map-toggle" title="How far back to draw where stations and objects have been">Tracks
             <input type="range" id="track-range" min="0" max="9" step="1" value="3"> <span id="track-label">1 h</span></label>
+          <button type="button" class="map-toggle" id="display-btn" title="Just the map, full screen, for a screen that is left on. It reloads itself when the app is updated. Press Esc to leave.">⛶ Display mode</button>
           <div class="map-prefetch" id="map-prefetch" hidden></div>
         </div>
+        <div class="display-bar" id="display-bar" hidden><span id="display-text"></span>
+          <button type="button" id="display-exit" title="Leave display mode (Esc)">Exit</button></div>
+        <div class="heard-legend" id="heard-legend" hidden></div>
+        <div class="chart-tip" id="heard-tip" hidden></div>
         <div class="map-nobase" id="map-attrib"></div>
         <div class="ctx-menu" id="ctx-menu" hidden>
           <button data-act="object">Place object here</button>
@@ -115,9 +138,11 @@
           <input id="new-convo-call" placeholder="New message to callsign…" maxlength="9" autocomplete="off">
           <button type="submit">Open</button>
         </form>
+        <div class="side-tools">
+          <button type="button" id="services-btn" class="wide" aria-expanded="false" title="Check in to a net, message a group, or use a bot (weather, SMS, email, lookups)">Groups &amp; services ▾</button>
+        </div>
         <div class="side-tools small">
           <label><input type="checkbox" id="show-overheard"> Show overheard traffic</label>
-          <button type="button" class="link" id="services-btn" aria-expanded="false">Services ▾</button>
         </div>
         <div class="services" id="services" hidden></div>
         <ul id="convo-list" class="convo-list"></ul>
@@ -125,6 +150,7 @@
       <div class="thread-wrap">
         <div class="thread-head" id="thread-head"><span class="muted">Select a conversation</span></div>
         <div class="thread" id="thread"></div>
+        <div class="service-bar hint-bar" id="group-hint" hidden></div>
         <div class="service-bar" id="service-bar" hidden></div>
         <div class="canned" id="canned" hidden></div>
         <form class="compose" id="compose" hidden>
@@ -230,8 +256,8 @@
               </label>
               <div id="obj-area-opts" hidden>
                 <div class="row">
-                  <label>Height (km) <input id="obj-area-h" type="number" min="1" step="1" value="10"></label>
-                  <label>Width (km) <input id="obj-area-w" type="number" min="1" step="1" value="10"></label>
+                  <label>Height (<span class="u-dist">mi</span>) <input id="obj-area-h" type="number" min="1" step="1" value="10"></label>
+                  <label>Width (<span class="u-dist">mi</span>) <input id="obj-area-w" type="number" min="1" step="1" value="10"></label>
                 </div>
                 <div class="row">
                   <label>Colour <select id="obj-area-color"></select></label>
@@ -287,7 +313,7 @@
       <div class="page">
         <div class="side-tools">
           <label class="small">Units
-            <select id="wx-units"><option value="us">°F, mph, in</option><option value="metric">°C, km/h, mm</option></select>
+            <select id="wx-units" title="Used on every page, in this browser"><option value="us">Miles, °F, mph, in</option><option value="metric">Kilometres, °C, km/h, mm</option></select>
           </label>
           <span class="small muted" id="wx-updated"></span>
         </div>
@@ -320,7 +346,7 @@
             <div class="chart" id="chart-hourly"></div>
           </div>
           <div class="card grow">
-            <h2>Channel use, last 60 minutes</h2>
+            <h2>Radio channel use, last 60 minutes</h2>
             <p class="hint" id="util-note"></p>
             <div class="chart" id="chart-minutes"></div>
           </div>
@@ -329,6 +355,26 @@
           <div class="card grow" style="flex-basis:100%"><h2>Who hears me</h2>
             <p class="hint" id="hm-summary"></p><div id="hm-table"></div>
             <button type="button" id="hm-map" hidden>Show on map</button></div>
+          <div class="card grow" style="flex-basis:100%" id="heard-card"><h2>Heard by radio</h2>
+            <div class="side-tools heard-tools">
+              <label class="small">Radio <select id="hs-conn"></select></label>
+              <label class="small">Period
+                <select id="hs-months">
+                  <option value="1">This month</option><option value="3">3 months</option><option value="12" selected>12 months</option><option value="0">All kept</option>
+                </select></label>
+              <button type="button" id="hs-map">Show on map</button>
+              <span class="small muted" id="hs-note"></span>
+            </div>
+            <p class="hint" id="hs-summary"></p>
+            <div id="hs-body" hidden>
+              <h3>Share of packets heard, by distance <span class="hint">of the packets iGates reported while this radio was working</span></h3>
+              <div class="chart" id="chart-heard-rings"></div>
+              <h3>Transmitters heard</h3>
+              <div id="hs-table" class="scroll-table"></div>
+              <h3>Nearest stations never heard direct <span class="hint">they transmitted on this radio's band (an iGate or a digipeater passed their packets on) and it received none of them first-hand</span></h3>
+              <div id="hs-never"></div>
+              <div id="hs-doubt"></div>
+            </div></div>
           <div class="card grow" style="flex-basis:100%"><h2>Misconfigured stations</h2>
             <p class="hint">Stations heard in this window whose packets show a setup mistake: a placeholder callsign, a position of 0°, 0°, or weather readings no sensor could produce.</p>
             <div id="stats-misconf"></div></div>
@@ -451,10 +497,16 @@
             <div class="form">
               <label>Watch list (one callsign per line, * = wildcard)
                 <textarea id="cfg-watch" rows="3" maxlength="2000" placeholder="W1AW&#10;N1ABC-*"></textarea></label>
-              <label>Alert when a station comes within (km, 0 = off)
+              <label>Alert when a station comes within (<span class="u-dist">mi</span>, 0 = off)
                 <input id="cfg-alert-range" type="number" min="0" max="500" value="0"></label>
               <label class="check"><input type="checkbox" id="cfg-alert-emerg"> Alert on Mic-E Emergency status</label>
               <label class="check"><input type="checkbox" id="pref-sound"> Play a sound (this browser only)</label>
+            </div>
+            <h2 style="margin-top:20px">Units</h2>
+            <div class="form">
+              <label>Distances and weather
+                <select id="pref-units"><option value="us">Miles, °F, mph, in</option><option value="metric">Kilometres, °C, km/h, mm</option></select></label>
+              <p class="hint">For every page, in this browser only. It changes what you see and type, not what is sent or stored.</p>
             </div>
             <h2 style="margin-top:20px">Map clutter</h2>
             <div class="form">

@@ -1,4 +1,4 @@
-import { LINK_COLORS, MapView, maidenhead } from "./map.js";
+import { HEARD_LABELS, LINK_COLORS, MapView, maidenhead } from "./map.js";
 import { COMMON_SYMBOLS, symbolHtml, symbolName } from "./symbols.js";
 
 const $ = (sel) => document.querySelector(sel);
@@ -16,6 +16,26 @@ const state = {
   view: "map",
   seenBulletins: Number(localStorage.getItem("seenBulletins") || 0),
 };
+
+// Display units, one choice for the whole app, kept in this browser: "us" (miles, °F, mph, in)
+// or "metric" (km, °C, km/h, mm). The server always works in km.
+state.units = localStorage.getItem("wxUnits") === "metric" ? "metric" : "us";
+const metric = () => state.units === "metric";
+const KM_PER_MI = 1.609344;
+const distUnit = () => (metric() ? "km" : "mi");
+const uDist = (km) => (metric() ? km : km / KM_PER_MI);
+// "4.7 mi", "18.8 mi", "112 mi"
+const fmtDist = (km) => { const v = uDist(km); return `${v < 100 ? v.toFixed(1) : Math.round(v).toLocaleString()} ${distUnit()}`; };
+// A setting the server keeps in whole km, shown and typed in the display unit. The field remembers
+// the km it was filled from, so one left alone gives back exactly that, not a rounded round trip.
+const kmShown = (km) => String(metric() ? km : Math.round(km / KM_PER_MI));
+const kmMax = (km) => String(metric() ? km : Math.floor(km / KM_PER_MI)); // the most that still fits
+const kmAttrs = (km) => `value="${kmShown(km)}" data-km="${km}" data-shown="${kmShown(km)}"`;
+function fillKm(el, km) { el.value = el.dataset.shown = kmShown(km); el.dataset.km = km; }
+function readKm(el) {
+  if (el.dataset.shown !== undefined && el.value === el.dataset.shown) return Number(el.dataset.km);
+  return metric() ? Number(el.value) : Math.round(Number(el.value) * KM_PER_MI);
+}
 
 // ------------------------------------------------------------------ utils
 async function api(path, opts = {}) {
@@ -239,6 +259,14 @@ document.addEventListener("click", (e) => { if (!e.target.closest("#map-opts")) 
 $("#map").addEventListener("pointerdown", () => { if (isPhone()) setDrawer(false); });
 
 // ----------------------------------------------------------------- status
+// A warning hidden by the operator stays hidden until the problem goes away and comes back.
+const warningKey = (w) => `${w.kind}:${w.conn}:${w.since}`;
+const hiddenWarnings = () => JSON.parse(localStorage.getItem("hiddenWarnings") || "[]");
+$("#health-hide").addEventListener("click", () => {
+  localStorage.setItem("hiddenWarnings", JSON.stringify((state.status?.warnings || []).map(warningKey)));
+  renderStatus();
+});
+
 function renderStatus() {
   const s = state.status;
   if (!s) return;
@@ -258,10 +286,22 @@ function renderStatus() {
       : (s.tncs_enabled === 0 ? "No TNC enabled" : `TNC offline (${s.tnc_host}:${s.tnc_port})`);
   }
   el.title = (s.tncs || []).map((t) => `${t.name}: ${t.host}:${t.port} ch ${t.kiss_port} — ${!t.enabled ? "disabled" : t.connected ? "connected" : "offline" + (t.error ? ` (${t.error})` : "")}${t.enabled && !t.transmit ? ", receive only" : ""}`).join("\n");
+  // Connected is not the same as working: a radio gone quiet, or nobody repeating us.
+  const warnings = s.warnings || [];
+  if (warnings.length) {
+    el.classList.remove("up");
+    el.querySelector(".label").textContent += ` · ⚠ ${warnings.map((w) => (w.kind === "quiet" ? `${w.name} quiet` : "not repeated")).join(", ")}`;
+    el.title += `\n\n${warnings.map((w) => w.text).join("\n")}`;
+  }
+  renderDisplayBar();
+  const shown = warnings.filter((w) => !hiddenWarnings().includes(warningKey(w)));
+  $("#health-banner").hidden = !shown.length;
+  $("#health-text").textContent = shown.map((w) => w.text).join(" ");
   const configured = s.tx_configured ?? s.tx_enabled;
   $("#tx-banner").hidden = configured;
   pathPickers.forEach((p) => p.refresh());
   renderSourceFilter();
+  if (fillHeardControls()) loadHeardCells(); // the radios are known now, or have changed
   if (state.cfg) updateCfgDerived();
   $("#tx-off-banner").hidden = !configured || !s.tx_paused;
   document.body.classList.toggle("tx-off", configured && !!s.tx_paused);
@@ -302,6 +342,7 @@ $("#tx-toggle").addEventListener("click", async () => {
 
 // -------------------------------------------------------------------- map
 const map = new MapView($("#map"), { lat: 39.8, lon: -98.6, zoom: 4 });
+map.fmtDist = fmtDist;
 
 function stationFilter() {
   const q = $("#station-search").value.trim().toUpperCase();
@@ -351,6 +392,25 @@ function applyFilter() {
 ["#station-search", "#age-filter", "#show-stations", "#show-objects", "#show-dead", "#show-wx", "#show-digis", "#show-hidden"].forEach((s) =>
   $(s).addEventListener("input", applyFilter));
 
+// Only the stations the age filter can show are loaded (a busy server knows thousands).
+// Widening the filter fetches the older ones.
+let stationsLoadedHours = 0;
+const ageHours = () => Number($("#age-filter").value) || Infinity;
+async function fetchStations() {
+  const hours = ageHours();
+  const list = await api(`/api/stations${Number.isFinite(hours) ? `?hours=${hours}` : ""}`);
+  stationsLoadedHours = hours;
+  return list;
+}
+$("#age-filter").addEventListener("change", async () => {
+  if (ageHours() <= stationsLoadedHours) return;
+  try {
+    for (const st of await fetchStations()) if (!state.stations.has(st.name)) state.stations.set(st.name, st);
+    map.setStations([...state.stations.values()]);
+    applyFilter();
+  } catch (err) { toast(`Could not load older stations: ${err.message}`, true); }
+});
+
 let listTimer = null;
 function scheduleStationList() {
   if (listTimer) return;
@@ -361,6 +421,7 @@ function renderStationList() {
   const f = stationFilter();
   const list = [...state.stations.values()].filter(f).sort((a, b) => new Date(b.last_heard) - new Date(a.last_heard));
   $("#station-count").textContent = list.length;
+  renderDisplayBar();
   $("#side-handle-text").textContent = state.selected && state.stations.has(state.selected)
     ? `${state.selected} · ${list.length} heard` : `${list.length} heard · tap for list`;
   $("#station-list").innerHTML = list.slice(0, 300).map((st) => `
@@ -384,7 +445,12 @@ $("#station-list").addEventListener("click", (e) => {
 async function selectStation(name, center = false) {
   state.selected = name;
   map.setSelected(name);
-  const st = state.stations.get(name);
+  let st = state.stations.get(name);
+  if (!st && name) {
+    // Heard longer ago than the list goes back: ask for it by name.
+    try { st = await api(`/api/stations/${encodeURIComponent(name)}`); upsertStation(st); } catch { /* never heard */ }
+    if (state.selected !== name) return;
+  }
   if (center && st && st.lat != null) map.centerOn(st.lat, st.lon, 10);
   document.querySelectorAll("#station-list li").forEach((li) => li.classList.toggle("sel", li.dataset.name === name));
   if (name && isPhone()) {
@@ -399,21 +465,21 @@ async function selectStation(name, center = false) {
 }
 map.onSelect = (name) => selectStation(name);
 
-// "green dashed polygon, 19 points · 262 × 210 km"
+// "green dashed polygon, 19 points · 163 × 130 mi"
 function areaText(a) {
   if (a.format === "storm") {
     const s = a.storm, bits = [esc(s.type_name)];
     if (s.wind_kt != null) bits.push(`winds ${s.wind_kt} kt${s.gust_kt != null ? `, gusts ${s.gust_kt} kt` : ""}`);
     if (s.pressure_mb != null) bits.push(`${s.pressure_mb} mb`);
-    const rings = (a.rings || []).map((r) => `<div><span class="swatch" style="background:${esc(r.color)}"></span>${esc(r.label)} out to ${r.nm} nm (${Math.round(r.nm * 1.852)} km)</div>`).join("");
+    const rings = (a.rings || []).map((r) => `<div><span class="swatch" style="background:${esc(r.color)}"></span>${esc(r.label)} out to ${r.nm} nm (${fmtDist(r.nm * 1.852)})</div>`).join("");
     return bits.join(" · ") + rings;
   }
   const lats = a.points.map((p) => p[0]), lons = a.points.map((p) => p[1]);
   const n = Math.max(...lats), s = Math.min(...lats), w = Math.min(...lons), e = Math.max(...lons);
   const h = (n - s) * 111.2, wd = (e - w) * 111.2 * Math.cos(((n + s) / 2) * Math.PI / 180);
-  const km = (v) => (v < 10 ? v.toFixed(1) : Math.round(v));
+  const size = (km) => { const v = uDist(km); return v < 10 ? v.toFixed(1) : Math.round(v); };
   const what = a.format === "multiline" ? `${a.shape}, ${a.points.length} points` : a.shape;
-  return `<span class="swatch" style="background:${esc(a.color)}"></span>${esc(a.color_name)} ${a.style !== "solid" ? esc(a.style) + " " : ""}${a.filled ? "filled " : ""}${esc(what)} · ${km(h)} × ${km(wd)} km`
+  return `<span class="swatch" style="background:${esc(a.color)}"></span>${esc(a.color_name)} ${a.style !== "solid" ? esc(a.style) + " " : ""}${a.filled ? "filled " : ""}${esc(what)} · ${size(h)} × ${size(wd)} ${distUnit()}`
     + (a.corridor_mi ? ` · corridor ${a.corridor_mi} mi each side` : "");
 }
 
@@ -424,7 +490,7 @@ function linksHtml(name, list) {
     const out = l.a === name ? l.a_to_b : l.b_to_a, back = l.a === name ? l.b_to_a : l.a_to_b;
     const dir = out && back ? `heard both ways (${out} out, ${back} back)` : out ? `${esc(other)} heard it ${out}×` : `it heard ${esc(other)} ${back}×`;
     return `<div class="link-row"><span class="swatch" style="background:${LINK_COLORS[l.health]}"></span><button class="link" data-station="${esc(other)}">${esc(other)}</button>
-      <span class="small muted">${l.health} · ${dir}${l.km != null ? ` · ${l.km} km` : ""} · last ${ago(l.last_heard)} ago</span></div>`;
+      <span class="small muted">${l.health} · ${dir}${l.km != null ? ` · ${fmtDist(l.km)}` : ""} · last ${ago(l.last_heard)} ago</span></div>`;
   }).join("");
   return rows + (list.length > 12 ? `<div class="small muted">and ${list.length - 12} more</div>` : "");
 }
@@ -645,7 +711,10 @@ const STATUS_LABEL = {
 function renderThread() {
   const key = state.activePeer;
   const head = $("#thread-head"), thread = $("#thread"), compose = $("#compose");
-  if (!key) { head.innerHTML = '<span class="muted">Select a conversation</span>'; thread.innerHTML = ""; compose.hidden = true; return; }
+  if (!key) {
+    head.innerHTML = '<span class="muted">Select a conversation, type a callsign to start one, or use <b>Groups &amp; services</b> to check in to a net or reach a bot.</span>';
+    thread.innerHTML = ""; compose.hidden = true; $("#group-hint").hidden = true; return;
+  }
   const c = conversations().find((x) => x.key === key);
   const isOvh = c?.ovh;
   const st = state.stations.get(key);
@@ -654,6 +723,8 @@ function renderThread() {
   compose.hidden = !!isOvh;
   const canned = (state.cfg?.canned_replies || "").split("\n").filter(Boolean);
   renderServiceBar(key, !!isOvh);
+  renderGroupHint(key, !!isOvh);
+  if (!isOvh) { head.insertAdjacentHTML("beforeend", heardNote(key)); checkHeard(key); }
   $("#canned").hidden = !!isOvh || !canned.length;
   $("#canned").innerHTML = canned.map((t) => `<button type="button" data-canned="${esc(t)}">${esc(t)}</button>`).join("");
   const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 40;
@@ -690,6 +761,8 @@ $("#thread").addEventListener("click", async (e) => {
 
 $("#thread-head").addEventListener("click", (e) => {
   if (e.target.closest("[data-back]")) $("#view-messages").classList.remove("show-thread");
+  const other = e.target.closest("[data-open]");
+  if (other) { const typed = $("#compose-text").value; openConversation(other.dataset.open); $("#compose-text").value = typed; updateComposeCounter(); }
 });
 const msgGroups = () => (state.cfg?.msg_groups || "").split(",").filter(Boolean);
 
@@ -701,7 +774,7 @@ const SERVICES = [
   { group: "Groups and nets" },
   { call: "ANSRVR", name: "Announcement groups", doc: "https://newenglanddigitalradio.com/wordpress/index.php/what-to-do-with-aprs/",
     about: "Message everyone in a named group (e.g. POTA, ISS, JOTA). Sending to a group also joins it; replies arrive from ANSRVR.",
-    templates: [["Message a group", "CQ <group> <message>"], ["Leave a group", "U <group>"], ["My groups", "L"], ["All groups", "?"], ["Who's in a group", "? <group>"], ["Stay joined quietly", "K <group>"]] },
+    templates: [["#APRSThursday check-in", "CQ HOTG <message>"], ["Message a group", "CQ <group> <message>"], ["Leave a group", "U <group>"], ["My groups", "L"], ["All groups", "?"], ["Who's in a group", "? <group>"], ["Stay joined quietly", "K <group>"]] },
   { call: "CQSRVR", name: "CQ groups", doc: "https://aprs-is.net/CQSrvr.aspx",
     about: "The original group server. One CQ per group per 30 minutes; you are dropped after 12 hours of inactivity.",
     templates: [["Message a group", "CQ <group> <message>"], ["Join quietly", "J <group>"], ["Leave a group", "U <group>"], ["My groups", "L"], ["All groups", "?"]] },
@@ -763,6 +836,59 @@ const SERVICES = [
     templates: [["Post a spot", "! <POTA|SOTA|WWFF> <reference> <frequency MHz> <mode> <comment>"]] },
 ];
 const serviceFor = (call) => SERVICES.find((s) => s.call === call);
+
+// A group is reached through its server, not by its own name: a message addressed to HOTG goes
+// to a station called HOTG, which does not exist. Every amateur callsign has a digit in it, so
+// a name without one that is not a known service is taken to be a group too.
+const KNOWN_GROUPS = { HOTG: "the #APRSThursday weekly net" };
+const hintDismissed = new Set(); // names the operator says really are stations
+function groupHintFor(key) {
+  if (!key || hintDismissed.has(key) || serviceFor(key) || msgGroups().includes(key)) return null;
+  if (KNOWN_GROUPS[key]) return { known: KNOWN_GROUPS[key] };
+  if (/\d/.test(key) || state.stations.has(key)) return null;
+  return [...state.messages.values()].some((m) => m.direction === "in" && m.source === key) ? null : {};
+}
+function renderGroupHint(key, hide) {
+  const h = hide ? null : groupHintFor(key);
+  $("#group-hint").hidden = !h;
+  if (!h) return;
+  $("#group-hint").innerHTML = `<div class="small">${h.known
+    ? `<b>${esc(key)}</b> is ${esc(h.known)}, a group on the ANSRVR server, not a station.`
+    : `<b>${esc(key)}</b> doesn't look like a callsign (they all contain a digit). If it is a group, it is reached through the ANSRVR server.`}
+    To reach a group, send <span class="mono">CQ ${esc(key)} your message</span> to <b>ANSRVR</b>. Replies come back in the ANSRVR conversation.</div>
+    <div class="canned-row"><button type="button" class="primary" data-hint="group">Message the group through ANSRVR</button>
+    <button type="button" data-hint="station">No, ${esc(key)} is a station</button></div>`;
+}
+$("#group-hint").addEventListener("click", (e) => {
+  const act = e.target.dataset.hint, key = state.activePeer;
+  if (!act || !key) return;
+  if (act === "station") { hintDismissed.add(key); renderThread(); $("#compose-text").focus(); return; }
+  // Carry what was typed over to ANSRVR as a group message, ready to send.
+  const typed = $("#compose-text").value.trim();
+  openConversation("ANSRVR");
+  const box = $("#compose-text"), text = `CQ ${key} ${typed || "<message>"}`;
+  box.value = text; updateComposeCounter(); box.focus();
+  if (!typed) box.setSelectionRange(text.length - "<message>".length, text.length);
+});
+
+// Has the addressee ever been heard, and under which SSIDs? A message to the wrong SSID is the
+// usual reason one is never acknowledged.
+const heardAs = new Map(); // callsign -> [names heard with that base callsign]
+async function checkHeard(key) {
+  if (heardAs.has(key) || serviceFor(key) || msgGroups().includes(key) || !/^[A-Z0-9]{1,9}(-[A-Z0-9]{1,2})?$/.test(key) || !/\d/.test(key)) return;
+  heardAs.set(key, null);
+  try {
+    heardAs.set(key, (await api(`/api/stations?call=${encodeURIComponent(key.split("-")[0])}`)).map((s) => s.name));
+    if (state.activePeer === key) renderThread();
+  } catch { heardAs.delete(key); }
+}
+function heardNote(key) {
+  const names = heardAs.get(key);
+  if (!names || names.includes(key)) return "";
+  const others = names.slice(0, 6).map((n) => `<button type="button" class="link" data-open="${esc(n)}">${esc(n)}</button>`).join(", ");
+  return `<div class="small muted heard-note">${esc(key)} has not been heard by this station${others ? `, but ${others} ${names.length === 1 ? "has" : "have"}` : ""}. `
+    + `${others ? "Check the SSID (the part after the dash)." : "A message can still get there if an iGate near them passes it on."}</div>`;
+}
 $("#services").innerHTML = SERVICES.map((s) => s.group
   ? `<h4>${esc(s.group)}</h4>`
   : `<button type="button" data-service="${s.call}"><b>${esc(s.name)}</b><span class="mono">${s.call}</span></button>`).join("")
@@ -818,6 +944,13 @@ $("#compose").addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = $("#compose-text").value.trim();
   if (!text || !state.activePeer) return;
+  if (groupHintFor(state.activePeer)) {
+    // Not sent: the operator chooses above whether this is a group or really a station.
+    const bar = $("#group-hint");
+    bar.classList.add("flash"); setTimeout(() => bar.classList.remove("flash"), 1500);
+    toast(`${state.activePeer} looks like a group. Choose above how to send this.`, true);
+    return;
+  }
   const blank = serviceFor(state.activePeer) && /<[^>]+>/.exec(text);
   if (blank) {
     toast(`Fill in ${blank[0]} before sending.`, true);
@@ -1015,9 +1148,10 @@ function areaDescriptor() {
   if (!shape) return null;
   const lat = Number($("#obj-lat").value) || 0;
   const root = (km, perDeg) => Math.max(1, Math.min(99, Math.round(Math.sqrt((km / perDeg) * 100))));
-  const yy = root(Number($("#obj-area-h").value) || 1, 111.2);
+  const unitKm = metric() ? 1 : KM_PER_MI; // the sizes are typed in the display unit
+  const yy = root((Number($("#obj-area-h").value) || 1) * unitKm, 111.2);
   const kmLon = 111.2 * Math.max(0.05, Math.cos((lat * Math.PI) / 180));
-  const xx = root(Number($("#obj-area-w").value) || 1, kmLon);
+  const xx = root((Number($("#obj-area-w").value) || 1) * unitKm, kmLon);
   const isLine = shape.startsWith("line");
   const type = AREA_TYPES[shape] + (!isLine && $("#obj-area-fill").checked ? 5 : 0);
   const p2 = (v) => String(v).padStart(2, "0");
@@ -1033,7 +1167,8 @@ function refreshObjArea() {
   if (!d) return;
   $("#obj-table").value = "\\"; $("#obj-code").value = "l"; highlightSymbol();
   $("#obj-area-fill").disabled = $("#obj-area").value.startsWith("line");
-  $("#obj-area-note").textContent = `Sends ${d.code}: about ${d.h.toFixed(d.h < 10 ? 1 : 0)} km tall × ${d.w.toFixed(d.w < 10 ? 1 : 0)} km wide (sizes round to what the format can express). Uses 7 of the comment's 43 characters and the area symbol.`;
+  const size = (km) => { const v = uDist(km); return `${v.toFixed(v < 10 ? 1 : 0)} ${distUnit()}`; };
+  $("#obj-area-note").textContent = `Sends ${d.code}: about ${size(d.h)} tall × ${size(d.w)} wide (sizes round to what the format can express). Uses 7 of the comment's 43 characters and the area symbol.`;
 }
 ["#obj-area", "#obj-area-h", "#obj-area-w", "#obj-area-color", "#obj-area-fill", "#obj-lat"].forEach((s) => $(s).addEventListener("input", refreshObjArea));
 // Split a stored comment back into the area controls and the plain text.
@@ -1047,8 +1182,8 @@ function loadObjArea(o) {
     $("#obj-area").value = Object.keys(AREA_TYPES).find((k) => AREA_TYPES[k] === base) || "";
     $("#obj-area-fill").checked = type !== 6 && type >= 5;
     const lat = Number(o.lat) || 0;
-    $("#obj-area-h").value = Math.max(1, Math.round((Number(m[2]) ** 2 / 100) * 111.2));
-    $("#obj-area-w").value = Math.max(1, Math.round((Number(m[4]) ** 2 / 100) * 111.2 * Math.max(0.05, Math.cos((lat * Math.PI) / 180))));
+    $("#obj-area-h").value = Math.max(1, Math.round(uDist((Number(m[2]) ** 2 / 100) * 111.2)));
+    $("#obj-area-w").value = Math.max(1, Math.round(uDist((Number(m[4]) ** 2 / 100) * 111.2 * Math.max(0.05, Math.cos((lat * Math.PI) / 180)))));
     $("#obj-area-color").value = String(Number(m[3].replace("/", "")) % 8);
     text = text.slice(7);
   }
@@ -1177,9 +1312,7 @@ function removeObject(id, name) {
 // ------------------------------------------------- weather & telemetry panels
 state.stExtra = null;
 const compass = (d) => ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(((d % 360) / 45)) % 8];
-// Display units for weather: "us" (°F, mph, in) or "metric" (°C, km/h, mm).
-state.units = localStorage.getItem("wxUnits") === "metric" ? "metric" : "us";
-const metric = () => state.units === "metric";
+// Weather readings in the display units (state.units, near the top).
 const uTemp = (f) => (metric() ? (f - 32) / 1.8 : f);
 const uSpeed = (mph) => (metric() ? mph * 1.609344 : mph);
 const uRain = (inch) => (metric() ? inch * 25.4 : inch);
@@ -1334,7 +1467,7 @@ function packetDetailHtml(d) {
     : '<div class="small muted">No digipeaters in the path.</div>';
 
   const r = d.route || [];
-  const routeTxt = r.length > 1 ? `${r.map((p) => esc(p.call)).join(" → ")}${d.route_km ? ` · ${d.route_km} km` : ""}` : "";
+  const routeTxt = r.length > 1 ? `${r.map((p) => esc(p.call)).join(" → ")}${d.route_km ? ` · ${fmtDist(d.route_km)}` : ""}` : "";
   const routeNote = d.direction === "rx" && !d.receiver_known ? '<p class="hint">Set your location in Settings to draw the last hop to you.</p>' : "";
   const unk = d.unlocated_digis?.length ? `<p class="hint">No known position for ${d.unlocated_digis.map(esc).join(", ")} yet, so that hop is skipped on the map.</p>` : "";
   return `
@@ -1359,7 +1492,7 @@ function showRoute(d) {
   map.fitBounds({ west: Math.min(...lons) - pad, east: Math.max(...lons) + pad, south: Math.min(...lats) - pad, north: Math.max(...lats) + pad });
   const box = $("#route-box");
   box.hidden = false;
-  box.innerHTML = `<span><strong>Packet #${d.id}</strong> · ${esc(d.how)}${d.route_km ? ` · ${d.route_km} km` : ""}</span><button class="link" data-clear>Clear route</button>`;
+  box.innerHTML = `<span><strong>Packet #${d.id}</strong> · ${esc(d.how)}${d.route_km ? ` · ${fmtDist(d.route_km)}` : ""}</span><button class="link" data-clear>Clear route</button>`;
   box.querySelector("[data-clear]").onclick = () => { map.setRoute(null); box.hidden = true; };
 }
 
@@ -1382,7 +1515,7 @@ async function hoverTrace(name) {
   if (seq !== traceSeq) return; // pointer already moved on
   map.setHoverRoute(entry.route);
   info.hidden = false;
-  info.textContent = `${name} · ${entry.how}${entry.km ? ` · ${entry.km} km` : ""}${entry.ts ? ` · ${ago(entry.ts)} ago` : ""}`
+  info.textContent = `${name} · ${entry.how}${entry.km ? ` · ${fmtDist(entry.km)}` : ""}${entry.ts ? ` · ${ago(entry.ts)} ago` : ""}`
     + (entry.route.length < 2 && entry.how !== "no packets stored" ? " (not enough known positions to draw)" : "");
 }
 function scheduleTrace(name) {
@@ -1496,6 +1629,7 @@ function readCfgForm() {
     const el = $(sel);
     out[k] = conv ? conv(el.value) : el.checked;
   }
+  out.alert_range_km = readKm($("#cfg-alert-range")) || 0;
   out[beaconPathKey] = bcnPath.value();
   out.beacon_tx_on = bcnTxOn.value() || "";
   out.tncs = readTncList();
@@ -1508,6 +1642,7 @@ function fillCfgForm(c) {
     if (!conv) el.checked = !!c[k];
     else el.value = c[k] == null ? "" : (k.startsWith("beacon_l") ? Number(c[k]).toFixed(5) : c[k]);
   }
+  fillKm($("#cfg-alert-range"), c.alert_range_km || 0);
   bcnPath.set(c.beacon_path ?? "");
   bcnTxOn.set(c.beacon_tx_on || null);
   renderTncList(c.tncs || []);
@@ -1610,7 +1745,7 @@ $("#cfg-form").addEventListener("submit", async (e) => {
 $("#cfg-revert").onclick = () => state.cfg && fillCfgForm(state.cfg);
 
 // ---- TNC connections editor
-const TNC_KEYS = ["id", "kind", "name", "host", "port", "kiss_port", "enabled", "transmit", "passcode", "filter"];
+const TNC_KEYS = ["id", "kind", "name", "host", "port", "kiss_port", "enabled", "transmit", "passcode", "filter", "expect_per_hour", "band", "range_km"];
 const normTncs = (list) => (list || []).map((t) => Object.fromEntries(TNC_KEYS.map((k) => [k, t[k]])));
 
 function renderTncList(list) {
@@ -1625,11 +1760,15 @@ function renderTncList(list) {
       </div>
       ${t.kind === "aprsis" ? `<div class="row">
         <label title="Your APRS-IS passcode. -1 = receive only.">Passcode <input data-k="passcode" value="${esc(t.passcode ?? "-1")}" maxlength="6" autocomplete="off" style="width:80px"></label>
-        <label style="flex:1" title="A number is a radius in km around your beacon location (empty = 50). Or APRS-IS filter syntax, e.g. r/40.1/-75.3/100 p/K3">Range km, or filter <input data-k="filter" value="${esc(t.filter ?? "")}" maxlength="120" placeholder="50" style="width:100%"></label>
+        <label style="flex:1" title="A number is a radius in ${metric() ? "km" : "miles"} around your beacon location (empty = ${kmShown(50)}). Or APRS-IS filter syntax, e.g. r/40.1/-75.3/100 p/K3: a distance inside a filter is always km">Range ${distUnit()}, or filter <input data-k="filter" ${/^\d+$/.test(t.filter ?? "") ? kmAttrs(t.filter) : `value="${esc(t.filter ?? "")}"`} maxlength="120" placeholder="${kmShown(50)}" style="width:100%"></label>
       </div>` : ""}
       <div class="row">
         <label class="check"><input type="checkbox" data-k="enabled" ${t.enabled ? "checked" : ""}> Enabled</label>
         <label class="check" title="Send outgoing packets through this TNC"><input type="checkbox" data-k="transmit" ${t.transmit ? "checked" : ""}> Transmit</label>
+        ${t.kind === "aprsis" ? "" : `<label title="Warn when this radio hears fewer packets an hour than this. 0 = compare it with what it heard over the last week.">Warn below (per hour) <input data-k="expect_per_hour" type="number" min="0" max="100000" value="${t.expect_per_hour || 0}" style="width:110px"></label>`}
+        ${t.kind === "aprsis" ? "" : `<label title="What this radio receives, for the Heard list: a packet an iGate reports counts as missed only by a radio that could have received it. Auto = LoRa if the name says LoRa, otherwise packet.">Band <select data-k="band">
+          ${[["auto", "Auto"], ["packet", "Packet (AFSK, 9600)"], ["lora", "LoRa"]].map(([v, l]) => `<option value="${v}" ${(t.band || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <label title="The furthest this radio can believably hear. A station heard from further away is set aside as probably relayed, and packets from beyond it are not counted as missed.">Believable range (${distUnit()}) <input data-k="range_km" type="number" min="1" max="${kmMax(20000)}" ${kmAttrs(t.range_km || 150)} style="width:80px"></label>`}
         <span class="st"><span class="dot"></span><span class="txt"></span></span>
         <span class="actions">
           <button type="button" data-act="test">Test</button>
@@ -1639,6 +1778,14 @@ function renderTncList(list) {
       <div class="small test-result"></div>
     </div>`).join("") : '<div class="empty">No connections. Add one to start receiving.</div>';
   updateTncStatusLines();
+}
+
+// The APRS-IS range: a plain number is a radius, typed in the display unit and kept in km. Filter
+// syntax goes through as written.
+function readFilter(el) {
+  if (el.dataset.shown !== undefined && el.value === el.dataset.shown) return el.dataset.km;
+  const raw = el.value.trim();
+  return /^\d+(\.\d+)?$/.test(raw) && !metric() ? String(Math.round(Number(raw) * KM_PER_MI)) : raw;
 }
 
 function readTncList() {
@@ -1654,7 +1801,10 @@ function readTncList() {
       enabled: v("enabled").checked,
       transmit: v("transmit").checked,
       passcode: v("passcode") ? v("passcode").value.trim() || "-1" : "-1",
-      filter: v("filter") ? v("filter").value.trim() : "",
+      filter: v("filter") ? readFilter(v("filter")) : "",
+      expect_per_hour: v("expect_per_hour") ? Number(v("expect_per_hour").value) || 0 : 0,
+      band: v("band") ? v("band").value : "auto",
+      range_km: v("range_km") ? readKm(v("range_km")) || 150 : 150,
     };
   });
 }
@@ -1670,6 +1820,7 @@ function updateTncStatusLines() {
     el.classList.add(t.connected ? "up" : "down");
     txt.textContent = t.connected
       ? `connected ${fmtDur(Date.now() / 1000 - t.connected_since)} · ${t.frames_in} in · ${t.frames_out} out`
+        + (t.quiet ? " · ⚠ gone quiet" : "")
         + (t.transmit && !t.can_transmit ? " · receive only (no valid passcode)" : "")
         + (t.kind === "aprsis" && t.server ? ` · server ${t.server}` : "")
         + (t.kind === "aprsis" ? (t.effective_filter ? ` · filter ${t.effective_filter}` : " · no filter: set your beacon location or a filter to receive anything") : "")
@@ -1684,8 +1835,8 @@ function addConnection(kind) {
   while (list.some((t) => t.id === `${prefix}${n}`)) n++;
   const id = `${prefix}${n}`;
   list.push(kind === "aprsis"
-    ? { id, kind, name: "APRS-IS", host: "rotate.aprs2.net", port: 14580, kiss_port: 0, enabled: true, transmit: false, passcode: "-1", filter: "" }
-    : { id, kind: "kiss", name: `TNC ${n}`, host: "", port: 8001, kiss_port: 0, enabled: true, transmit: true, passcode: "-1", filter: "" });
+    ? { id, kind, name: "APRS-IS", host: "rotate.aprs2.net", port: 14580, kiss_port: 0, enabled: true, transmit: false, passcode: "-1", filter: "", expect_per_hour: 0, band: "auto", range_km: 150 }
+    : { id, kind: "kiss", name: `TNC ${n}`, host: "", port: 8001, kiss_port: 0, enabled: true, transmit: true, passcode: "-1", filter: "", expect_per_hour: 0, band: "auto", range_km: 150 });
   renderTncList(list);
   updateCfgDerived();
   document.querySelector(`#cfg-tncs .tnc-card[data-id="${id}"] [data-k=${kind === "aprsis" ? "passcode" : "host"}]`)?.focus();
@@ -1846,10 +1997,10 @@ function renderLayers() {
 // Human description of a downloaded area: its corners' grid squares and size.
 function areaLabel(a) {
   const km = (dLat, dLon, lat) => [Math.abs(dLat) * 111, Math.abs(dLon) * 111 * Math.cos((lat * Math.PI) / 180)];
-  const [h, w] = km(a.north - a.south, a.east - a.west, (a.north + a.south) / 2);
+  const [h, w] = km(a.north - a.south, a.east - a.west, (a.north + a.south) / 2).map(uDist);
   const sw = maidenhead(a.south, a.west, 4), ne = maidenhead(a.north, a.east, 4);
   const grids = sw === ne ? sw : `${sw} – ${ne}`;
-  const size = w > 1000 || h > 1000 ? `${Math.round(w / 100) * 100} × ${Math.round(h / 100) * 100} km` : `${Math.round(w)} × ${Math.round(h)} km`;
+  const size = w > 1000 || h > 1000 ? `${Math.round(w / 100) * 100} × ${Math.round(h / 100) * 100} ${distUnit()}` : `${Math.round(w)} × ${Math.round(h)} ${distUnit()}`;
   return `<strong>${grids}</strong> <span class="small muted">${size} around ${fmtCoord((a.north + a.south) / 2, (a.east + a.west) / 2)}</span>`;
 }
 
@@ -2001,6 +2152,120 @@ $("#links-hours").addEventListener("change", () => { localStorage.setItem("links
 setInterval(() => { if ($("#show-links").checked && state.view === "map") loadLinks(); }, 60000);
 loadLinks();
 
+// Heard from layer and the Heard list: which transmitters each radio hears, from where, and
+// what it misses (counted by the server from the packet log, kept by month).
+const radioConns = () => connections().filter((t) => t.kind === "kiss");
+const heardPrefs = {
+  conn: localStorage.getItem("heardConn") || "",
+  mode: ["share", "count", "recent", "heat"].includes(localStorage.getItem("heardMode")) ? localStorage.getItem("heardMode") : "share",
+  months: ["1", "3", "12", "0"].includes(localStorage.getItem("heardMonths")) ? localStorage.getItem("heardMonths") : "12",
+};
+const heardConn = () => { const r = radioConns(); return (r.find((t) => t.id === heardPrefs.conn) || r[0] || {}).id || ""; };
+function setHeardPref(key, value) {
+  heardPrefs[key] = value;
+  localStorage.setItem(`heard${key[0].toUpperCase()}${key.slice(1)}`, value);
+  fillHeardControls();
+  loadHeardCells(true);
+  if (state.view === "stats") loadHeardStats(true);
+}
+let heardControlsKey = "";
+function fillHeardControls() {
+  const r = radioConns(), conn = heardConn();
+  const key = JSON.stringify([r.map((t) => [t.id, t.name]), conn, heardPrefs.mode, heardPrefs.months]);
+  if (key === heardControlsKey) return false;
+  heardControlsKey = key;
+  const options = r.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("");
+  for (const id of ["#heard-conn", "#hs-conn"]) { $(id).innerHTML = options; $(id).value = conn; $(id).hidden = r.length < 2; }
+  $("#heard-mode").value = heardPrefs.mode;
+  $("#heard-months").value = $("#hs-months").value = heardPrefs.months;
+  $("#heard-months").hidden = heardPrefs.mode === "heat"; // the heat map is of everything ever heard
+  $("#show-heard").disabled = !r.length;
+  $("#heard-card").hidden = !r.length;
+  return true;
+}
+const HEARD_STEPS = [1, 2, 5, 10, 20, 50, 100];
+// Merge squares until one is at least 14 px across at this zoom: big enough to find at a glance.
+// The heat map blurs them together, so it takes them much finer.
+const heardStepFor = (zoom, px = 14) => HEARD_STEPS.find((n) => (n * 256 * 2 ** zoom) / 36000 >= px) || 100;
+let heardFetched = null, heardSeq = 0, heardTimer = null, heardLegendKey = "";
+async function loadHeardCells(force = false) {
+  const on = $("#show-heard").checked, conn = heardConn();
+  $("#heard-opts").hidden = !on;
+  if (!on || !conn) { heardFetched = null; map.setHeard(null); renderHeardLegend(); return; }
+  if (state.view !== "map") return;
+  const heat = heardPrefs.mode === "heat", months = heat ? "0" : heardPrefs.months;
+  const b = map.getBounds(), step = heardStepFor(map.zoom, heat ? 4 : 14), f = heardFetched;
+  if (!(b.east > b.west && b.north > b.south)) return;
+  if (!force && f && f.conn === conn && f.months === months && f.step === step
+    && b.west >= f.west && b.east <= f.east && b.south >= f.south && b.north <= f.north) {
+    if (map.heard && map.heard.mode !== heardPrefs.mode) map.setHeard({ ...map.heard, mode: heardPrefs.mode });
+    renderHeardLegend();
+    return;
+  }
+  // Ask for half a screen more on every side, so small moves need no new request.
+  const px = (b.east - b.west) / 2, py = (b.north - b.south) / 2;
+  const box = { west: Math.max(-180, b.west - px), east: Math.min(180, b.east + px), south: Math.max(-90, b.south - py), north: Math.min(90, b.north + py) };
+  const seq = ++heardSeq;
+  try {
+    const d = await api(`/api/heard/cells?conn=${encodeURIComponent(conn)}&months=${months}&step=${step}`
+      + `&west=${box.west.toFixed(4)}&south=${box.south.toFixed(4)}&east=${box.east.toFixed(4)}&north=${box.north.toFixed(4)}`);
+    if (seq !== heardSeq || !$("#show-heard").checked) return;
+    heardFetched = { conn, months, step, ...box };
+    map.setHeard({ step, size: d.size_deg, cells: d.cells, mode: heardPrefs.mode });
+    const heardSquares = d.cells.filter((c) => c[2] > 0).length;
+    $("#heard-note").textContent = !d.cells.length ? "nothing here yet"
+      : `${heardSquares} square${heardSquares === 1 ? "" : "s"} heard${heat ? "" : ` · ${d.cells.length - heardSquares} not`}${d.truncated ? " · zoom in for all" : ""}`;
+  } catch (err) { $("#heard-note").textContent = "could not load"; }
+  renderHeardLegend();
+}
+function renderHeardLegend() {
+  const el = $("#heard-legend"), on = $("#show-heard").checked && !!map.heard;
+  const mode = heardPrefs.mode, colors = map.heardColors();
+  const key = on ? `${heardConn()}/${mode}/${colors[0]}` : "";
+  el.hidden = !on;
+  if (key === heardLegendKey) return;
+  heardLegendKey = key;
+  if (!on) return;
+  const title = { share: "share of packets heard", count: "packets heard", recent: "last heard", heat: "everything ever heard" }[mode];
+  const swatch = (color, label) => `<span><i style="background:${color}"></i>${esc(label)}</span>`;
+  el.innerHTML = `<div class="t">${esc(connName(heardConn()))}: ${title}</div><div class="keys">`
+    + (mode === "heat" ? `<span>fewer packets</span><b class="heat" style="background:linear-gradient(90deg, ${map.heatGradient()})"></b><span>more</span>`
+      : (mode === "share" ? `<span><i class="none"></i>none</span>` : "") + HEARD_LABELS[mode].map((label, i) => swatch(colors[i], label)).join(""))
+    + `</div>`;
+}
+// Distance and compass direction from your own position (Settings → My beacon) to a place.
+function fromHere(lat, lon) {
+  const c = state.cfg;
+  if (!c || c.beacon_lat == null || c.beacon_lon == null) return null;
+  const rad = Math.PI / 180, p1 = c.beacon_lat * rad, p2 = lat * rad, dl = (lon - c.beacon_lon) * rad;
+  const a = Math.sin((p2 - p1) / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  const deg = (Math.atan2(Math.sin(dl) * Math.cos(p2), Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl)) / rad + 360) % 360;
+  return { km: 2 * 6371.0088 * Math.asin(Math.sqrt(a)), dir: ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(deg / 45) % 8] };
+}
+map.onHeardHover = (cell, x, y) => {
+  const tip = $("#heard-tip"), h = map.heard;
+  if (!cell || !h || state.view !== "map") { tip.hidden = true; return; }
+  const heard = cell[2], missed = cell[3], total = heard + missed;
+  const lines = [heard
+    ? (missed ? `Heard <strong>${heard.toLocaleString()}</strong> of ${total.toLocaleString()} packets sent from here (${Math.round((100 * heard) / total)}%)`
+      : `Heard <strong>${heard.toLocaleString()}</strong> packet${heard === 1 ? "" : "s"} from here`)
+    : `<strong>None</strong> of ${missed.toLocaleString()} packet${missed === 1 ? "" : "s"} sent from here ${missed === 1 ? "was" : "were"} heard`];
+  if (cell[4]) lines.push(`Last heard ${fmtDateTime(cell[4] * 1000)}`);
+  const at = fromHere((cell[0] + 0.5) * h.size - 90, (cell[1] + 0.5) * h.size - 180);
+  const where = [at ? `${fmtDist(at.km)} ${at.dir} of you` : "", h.step > 1 ? `square about ${Math.max(1, Math.round(uDist(h.size * 111)))} ${distUnit()} across` : ""].filter(Boolean);
+  if (where.length) lines.push(`<span class="muted">${where.join(" · ")}</span>`);
+  tip.innerHTML = lines.join("<br>");
+  tip.hidden = false;
+  tip.style.left = `${Math.max(8, Math.min(x + 14, window.innerWidth - tip.offsetWidth - 8))}px`;
+  tip.style.top = `${Math.min(y + 14, window.innerHeight - tip.offsetHeight - 8)}px`;
+};
+$("#show-heard").checked = localStorage.getItem("showHeard") === "1";
+$("#show-heard").addEventListener("change", () => { localStorage.setItem("showHeard", $("#show-heard").checked ? "1" : "0"); loadHeardCells(true); });
+$("#heard-conn").addEventListener("change", () => setHeardPref("conn", $("#heard-conn").value));
+$("#heard-mode").addEventListener("change", () => setHeardPref("mode", $("#heard-mode").value));
+$("#heard-months").addEventListener("change", () => setHeardPref("months", $("#heard-months").value));
+setInterval(() => { if ($("#show-heard").checked && state.view === "map") loadHeardCells(true); }, 120000);
+
 // Dark map: on or off as last chosen; before any choice it follows the device's dark setting.
 {
   const saved = localStorage.getItem("darkMap");
@@ -2037,6 +2302,7 @@ $("#show-coverage").addEventListener("change", () => refreshCoverage(true));
 let viewTimer = null, lastViewKey = "";
 map.onView = () => {
   if ($("#show-coverage").checked) refreshCoverage();
+  if ($("#show-heard").checked) { clearTimeout(heardTimer); heardTimer = setTimeout(() => loadHeardCells(), 250); }
   clearTimeout(viewTimer);
   viewTimer = setTimeout(() => {
     const layer = state.layers.find((l) => l.id === map.layer);
@@ -2095,15 +2361,19 @@ function beep(urgent = false) {
     });
   } catch { /* audio not available */ }
 }
-const ALERT_ICON = { emergency: "🚨", watch: "👀", range: "📍" };
+const ALERT_ICON = { emergency: "🚨", watch: "👀", range: "📍", quiet: "🔇", unheard: "📡" };
+const HEALTH_ALERTS = ["quiet", "unheard"]; // about a connection, not a station: they open Stats
+// The server writes a range alert in km: show it in the display unit.
+const alertText = (a) => (a.kind === "range" && !metric()
+  ? a.text.replace(/(\d+(?:\.\d+)?) km\b/g, (_, km) => fmtDist(Number(km))) : a.text);
 function renderAlerts() {
   const unread = state.alerts.filter((a) => !a.read).length;
   $("#bell-badge").hidden = !unread; $("#bell-badge").textContent = unread;
   $("#bell-menu").innerHTML = `<div class="head"><span>Alerts</span>
       <span>${state.alerts.length ? '<button class="link small" data-clear>Clear all</button>' : ""}</span></div>`
     + (state.alerts.length ? state.alerts.slice(0, 50).map((a) => `
-      <div class="item ${a.read ? "" : "unread"} ${a.kind}" data-station="${esc(a.station)}">
-        <div>${ALERT_ICON[a.kind] || "🔔"} ${esc(a.text)}</div><div class="when">${fmtDateTime(a.ts)} · ${ago(a.ts)} ago</div></div>`).join("")
+      <div class="item ${a.read ? "" : "unread"} ${a.kind}" data-station="${esc(a.station)}" data-kind="${esc(a.kind)}">
+        <div>${ALERT_ICON[a.kind] || "🔔"} ${esc(alertText(a))}</div><div class="when">${fmtDateTime(a.ts)} · ${ago(a.ts)} ago</div></div>`).join("")
       : '<div class="item" style="cursor:default"><span class="muted">No alerts. Set up a watch list or a range alert in Settings.</span></div>');
 }
 async function loadAlerts() {
@@ -2127,29 +2397,48 @@ $("#bell-menu").addEventListener("click", async (e) => {
     return;
   }
   const item = e.target.closest("[data-station]");
-  if (item) { $("#bell-menu").hidden = true; renderAlerts(); showView("map"); selectStation(item.dataset.station, true); }
+  if (!item) return;
+  $("#bell-menu").hidden = true; renderAlerts();
+  if (HEALTH_ALERTS.includes(item.dataset.kind)) showView("stats");
+  else { showView("map"); selectStation(item.dataset.station, true); }
 });
 function onAlert(a) {
   state.alerts.unshift(a);
   renderAlerts();
   const el = document.createElement("div");
   el.className = `toast alert ${a.kind}`;
-  el.textContent = `${ALERT_ICON[a.kind] || "🔔"} ${a.text}`;
+  el.textContent = `${ALERT_ICON[a.kind] || "🔔"} ${alertText(a)}`;
   $("#toasts").appendChild(el);
   setTimeout(() => el.remove(), a.kind === "emergency" ? 15000 : 7000);
-  notify(a.kind === "emergency" ? "APRS EMERGENCY" : "APRS alert", a.text);
+  notify(a.kind === "emergency" ? "APRS EMERGENCY" : "APRS alert", alertText(a));
   if (soundOn()) beep(a.kind === "emergency");
 }
 
 // ---------------------------------------------------------------- weather
 let wxTimer = null;
-$("#wx-units").value = state.units;
-$("#wx-units").addEventListener("change", (e) => {
-  state.units = e.target.value;
+// Units: the same choice on the Weather page and in Settings.
+function applyUnits() {
+  for (const id of ["#wx-units", "#pref-units"]) $(id).value = state.units;
+  document.querySelectorAll(".u-dist").forEach((el) => { el.textContent = distUnit(); });
+  $("#cfg-alert-range").max = kmMax(500);
+}
+function setUnits(units) {
+  // What the settings form holds, read in the old unit, so it can be shown again in the new one.
+  const alertKm = readKm($("#cfg-alert-range")) || 0, tncs = readTncList();
+  state.units = units === "metric" ? "metric" : "us";
   localStorage.setItem("wxUnits", state.units);
-  state.stExtra = null; // station panels are cached in the old units
-  loadWeather(); renderStationList();
-});
+  applyUnits();
+  fillKm($("#cfg-alert-range"), alertKm);
+  renderTncList(tncs);
+  updateCfgDerived();
+  state.stExtra = null; heardStatsKey = ""; // station panels and the heard list are kept in the old units
+  refreshObjArea(); renderStationList(); renderAlerts(); map.redraw();
+  if (state.view === "weather") loadWeather();
+  if (state.view === "stats") loadStats();
+  if (state.view === "offline") loadLayers();
+}
+for (const id of ["#wx-units", "#pref-units"]) $(id).addEventListener("change", (e) => setUnits(e.target.value));
+applyUnits();
 async function loadWeather() {
   let d;
   try { d = await api("/api/weather?hours=24"); } catch (err) { toast(`Weather: ${err.message}`, true); return; }
@@ -2159,7 +2448,7 @@ async function loadWeather() {
     <thead><tr><th>Station</th><th>Distance</th><th>Temp</th><th>Humidity</th><th>Pressure</th><th>Wind</th><th>Gust</th><th>Rain 1 h</th><th>Rain 24 h</th><th>Updated</th></tr></thead>
     <tbody>${rows.map((r) => { const w = r.weather; return `<tr>
       <td><button class="link" data-station="${esc(r.name)}">${esc(r.name)}</button></td>
-      <td>${r.km == null ? "—" : metric() ? `${r.km} km` : `${(r.km / 1.609344).toFixed(1)} mi`}</td>
+      <td>${r.km == null ? "—" : fmtDist(r.km)}</td>
       <td><strong>${num(w.temp_f, (v) => `${uTemp(v).toFixed(metric() ? 1 : 0)}${tempUnit()}`)}</strong></td>
       <td>${num(w.humidity, (v) => `${Math.round(v)}%`)}</td>
       <td>${num(w.pressure_mb, (v) => `${v.toFixed(1)} mb`)}</td>
@@ -2194,7 +2483,7 @@ async function loadHeardMe() {
       <td><button class="link" data-station="${esc(r.call)}">${esc(r.call)}</button></td>
       <td>${r.role === "igate" ? "iGate (to internet)" : "Digipeater"}</td>
       <td>${r.packets}</td><td>${r.role === "digi" ? r.first_hop : "—"}</td>
-      <td>${r.km == null ? "position unknown" : `${r.km} km`}</td>
+      <td>${r.km == null ? "position unknown" : fmtDist(r.km)}</td>
       <td>${esc(r.via.map(connName).join(", "))}</td>
       <td class="small muted">${ago(r.last)} ago</td></tr>`).join("")}</tbody></table>`
     : `<div class="empty">${d.sent ? "Nothing has been heard relaying your packets yet. Digipeaters only show up if you can hear them repeat you; iGates need an APRS-IS connection." : ""}</div>`;
@@ -2221,6 +2510,7 @@ async function loadStats() {
     const d = await api(`/api/stats?hours=${$("#stats-hours").value}${sourcesParam()}`);
     renderStats(d);
     loadHeardMe();
+    loadHeardStats();
     $("#stats-updated").textContent = `Updated ${fmtTime(new Date())} · refreshes every 30 s`
       + (state.sources ? ` · showing only: ${[...state.sources].map(connName).join(", ")}` : "");
   } catch (err) { toast(`Stats: ${err.message}`, true); }
@@ -2239,6 +2529,8 @@ function renderStats(d) {
   const h = d.health, a = d.airtime, w = d.window_hours;
   const win = w >= 24 ? `${w / 24 === 1 ? "24 h" : `${w / 24} days`}` : `${w} h`;
   const tncs = d.tncs || [];
+  const hasRadio = a.radio_connections.length > 0;
+  const byRadio = (b) => (b.rx_radio !== b.rx ? ` (${b.rx_radio.toLocaleString()} by radio)` : "");
   const enabledTncs = tncs.filter((t) => t.enabled);
   const upTncs = enabledTncs.filter((t) => t.connected);
   const tncSub = enabledTncs.length === 1
@@ -2248,12 +2540,14 @@ function renderStats(d) {
     tile(enabledTncs.length > 1 ? "TNCs" : "TNC",
       enabledTncs.length > 1 ? `${upTncs.length}/${enabledTncs.length} connected` : upTncs.length ? "✓ Connected" : "✗ Offline", "",
       tncSub || "none enabled", upTncs.length === enabledTncs.length && upTncs.length ? "ok" : upTncs.length ? "warn" : "bad"),
-    tile("Channel use", fmtPct(a.util_pct, 2), "%", `estimated, last ${win} · busiest 10 min ${fmtPct(a.peak_10m_pct)}%`),
-    tile("Your airtime", fmtPct(a.tx_share_pct), "%", `of channel airtime · ${a.tx_s} s sent`),
-    tile("Packets heard", fmtRate(d.rates.rx_per_hour), "/h", `${d.packets.rx.toLocaleString()} in ${win} · ${d.rates.rx_last_10m} in last 10 min`),
+    // Airtime is the radio's: a packet from the internet took none of the channel.
+    hasRadio ? tile("Radio channel use", fmtPct(a.util_pct, 2), "%", `estimated, last ${win} · busiest 10 min ${fmtPct(a.peak_10m_pct)}%`)
+      : tile("Radio channel use", "—", "", "no radio connection in this view"),
+    tile("Your airtime", hasRadio ? fmtPct(a.tx_share_pct) : "—", hasRadio ? "%" : "", `of radio airtime · ${a.tx_s} s sent`),
+    tile("Packets heard", fmtRate(d.rates.rx_per_hour), "/h", `${d.packets.rx.toLocaleString()} in ${win}${byRadio(d.packets)} · ${d.rates.rx_last_10m} in last 10 min`),
     tile("Packets sent", fmtRate(d.rates.tx_per_hour), "/h", `${d.packets.tx.toLocaleString()} in ${win}`),
     tile("Stations heard", d.stations_heard, "", `in ${win}`),
-    tile("Heard direct", fmtPct(d.direct_pct, 0), "%", `${fmtPct(d.digipeated_pct, 0)}% via digipeaters`),
+    tile("Heard direct", fmtPct(d.direct_pct, 0), d.direct_pct == null ? "" : "%", d.direct_pct == null ? "nothing heard by radio" : `of radio packets · ${fmtPct(d.digipeated_pct, 0)}% via digipeaters`),
     tile("Message acks", d.messages.ack_rate_pct == null ? "—" : fmtPct(d.messages.ack_rate_pct, 0), d.messages.ack_rate_pct == null ? "" : "%", `${d.messages.sent} sent · ${d.messages.acked} acked · ${d.messages.failed} no ack`),
     tile("Last packet heard", d.last_rx ? ago(d.last_rx) : "—", d.last_rx ? " ago" : "", d.last_rx ? fmtTime(d.last_rx) : "nothing in this window"),
   ].join("");
@@ -2262,15 +2556,15 @@ function renderStats(d) {
   const now = Date.now();
   barChart($("#chart-hourly"), d.hourly.map((b, i) => ({
     label: new Date(now - (d.hourly.length - 1 - i) * 3600e3).toLocaleTimeString([], { hour: "numeric" }),
-    tip: `${new Date(now - (d.hourly.length - 1 - i) * 3600e3).toLocaleString([], { weekday: "short", hour: "numeric" })}<br>Received <strong>${b.rx}</strong> · Sent <strong>${b.tx}</strong><br>Channel use ${b.util_pct}%`,
+    tip: `${new Date(now - (d.hourly.length - 1 - i) * 3600e3).toLocaleString([], { weekday: "short", hour: "numeric" })}<br>Received <strong>${b.rx}</strong>${byRadio(b)} · Sent <strong>${b.tx}</strong><br>Radio channel use ${b.util_pct}%`,
     parts: [{ v: b.rx, cls: "rx" }, { v: b.tx, cls: "tx" }],
   })), { unit: "" });
   barChart($("#chart-minutes"), d.minutes.map((b, i) => ({
     label: i % 10 === 0 ? `-${60 - i}m` : "",
-    tip: `${60 - i} min ago<br>Channel use <strong>${b.util_pct}%</strong><br>${b.rx} heard · ${b.tx} sent`,
+    tip: `${60 - i} min ago<br>Radio channel use <strong>${b.util_pct}%</strong><br>${b.rx} heard${byRadio(b)} · ${b.tx} sent`,
     parts: [{ v: b.util_pct, cls: "rx" }],
   })), { unit: "%" });
-  $("#util-note").textContent = `Estimated from packet sizes at ${d.assumptions.baud} baud with ${d.assumptions.txdelay_ms} ms TX delay (AIRTIME_BAUD / AIRTIME_TXDELAY_MS). Above ~50–60% a 1200-baud APRS channel is congested.`;
+  $("#util-note").textContent = `Packets heard and sent by radio only; packets from the internet take no airtime. Estimated from packet sizes at ${d.assumptions.baud} baud with ${d.assumptions.txdelay_ms} ms TX delay (AIRTIME_BAUD / AIRTIME_TXDELAY_MS). Above ~50–60% a 1200-baud APRS channel is congested.`;
 
   const rank = (items, key, fmt = (x) => x.toLocaleString(), click = true) => {
     if (!items.length) return '<div class="empty">Nothing yet.</div>';
@@ -2291,7 +2585,7 @@ function renderStats(d) {
   $("#stats-digis").innerHTML = rank(d.top_digis, "packets");
   $("#stats-rf").innerHTML = rank(d.heard_on_rf, "packets");
   const haveLoc = state.cfg && state.cfg.beacon_lat != null;
-  $("#stats-range").innerHTML = d.longest_direct.length ? rank(d.longest_direct, "km", (v) => `${v} km`)
+  $("#stats-range").innerHTML = d.longest_direct.length ? rank(d.longest_direct, "km", (v) => fmtDist(v))
     : `<div class="empty">${haveLoc ? "No positions heard direct (without a digipeater) in this window." : "Set your location in Settings to measure range."}</div>`;
   $("#stats-types").innerHTML = rank(Object.entries(d.types).map(([t, n]) => ({ label: t, n })), "n", undefined, false);
   $("#stats-devices").innerHTML = rank(d.devices.map((x) => ({ label: x.device, n: x.stations })), "n", undefined, false);
@@ -2301,7 +2595,9 @@ function renderStats(d) {
     ["App running", `${fmtDur((Date.now() - upSince) / 1000)} (since ${fmtDateTime(upSince)})`],
     ...tncs.map((t) => [esc(t.name), `${esc(t.host)}:${t.port} ch ${t.kiss_port} · ${!t.enabled ? "disabled"
       : t.connected ? `connected ${fmtDur(Date.now() / 1000 - t.connected_since)}` : `offline${t.error ? ` (${esc(t.error)})` : ""}`}`
-      + `${t.enabled && !t.transmit ? " · receive only" : ""} · ${t.rx_packets} heard in window · ${t.frames_in} in / ${t.frames_out} out since connect${t.server ? ` · server ${esc(t.server)}` : ""}`]),
+      + `${t.enabled && !t.transmit ? " · receive only" : ""} · ${t.rx_packets} heard in window · ${t.frames_in} in / ${t.frames_out} out since connect${t.server ? ` · server ${esc(t.server)}` : ""}`
+      + (t.quiet ? `<div><span class="pill warn">gone quiet</span> ${esc(t.quiet)}</div>` : "")]),
+    ...(state.status?.warnings || []).filter((x) => x.kind === "unheard").map((x) => ["Not repeated", `<span class="pill warn">check</span> ${esc(x.text)}`]),
     ["Duplicates", `${d.duplicates_dropped} packet${d.duplicates_dropped === 1 ? "" : "s"} heard on more than one TNC (counted once)`],
     ["Transmit", h.tx_paused ? '<span class="pill">TX off</span>' : h.tx_enabled ? '<span class="pill ok">on</span>' : '<span class="pill bad">no callsign</span>'],
     ["Beacon", h.beacon_enabled ? `on${h.last_beacon ? ` · last ${ago(h.last_beacon)} ago` : ""}` : "off"],
@@ -2319,10 +2615,82 @@ $("#view-stats").addEventListener("click", (e) => {
   if (b) { showView("map"); selectStation(b.dataset.station, true); }
 });
 
+// ----------------------------------------------------------- heard by radio
+// The slower-changing half of the Stats page: asked for when the page opens or a choice
+// changes, and again every couple of minutes while it stays open.
+let heardStatsAt = 0, heardStatsKey = "";
+async function loadHeardStats(force = false) {
+  const conn = heardConn();
+  if (!conn) return;
+  const key = `${conn}/${heardPrefs.months}`;
+  if (!force && key === heardStatsKey && Date.now() - heardStatsAt < 120000) return;
+  let d;
+  try { d = await api(`/api/heard?conn=${encodeURIComponent(conn)}&months=${heardPrefs.months}`); } catch { $("#hs-note").textContent = "could not load"; return; }
+  heardStatsAt = Date.now(); heardStatsKey = key;
+  renderHeardStats(d);
+}
+function renderHeardStats(d) {
+  const t = d.totals, n = (v) => v.toLocaleString();
+  const period = { 1: "this month", 3: "the last 3 months", 12: "the last 12 months", 0: "everything kept" }[d.months] || `${d.months} months`;
+  $("#hs-note").textContent = d.catching_up ? `still counting the packet log · done up to ${fmtDateTime(d.tracked_until)}`
+    : d.tracked_until ? `counted up to ${fmtTime(d.tracked_until)}` : "";
+  const any = d.stations.length > 0 || d.rings.some((r) => r.heard + r.missed > 0);
+  $("#hs-body").hidden = !any;
+  $("#hs-summary").textContent = !any
+    ? `${d.name} has not heard anything in ${period}${d.catching_up ? " so far" : ""}. Packets it hears are counted here within a few minutes.`
+    : `In ${period}, ${d.name} heard ${n(t.stations)} transmitter${t.stations === 1 ? "" : "s"} and ${n(t.heard)} packet${t.heard === 1 ? "" : "s"}: `
+      + `${n(t.direct)} straight from the sender and ${n(t.relayed)} from a digipeater.`
+      + (t.furthest ? ` The furthest was ${t.furthest.call} at ${fmtDist(t.furthest.km)}.` : "")
+      + (t.furthest_relayed ? ` The furthest packet to come by way of a digipeater was from ${t.furthest_relayed.call}, ${fmtDist(t.furthest_relayed.km)} away.` : "")
+      + (d.located ? "" : " Set your location in Settings → My beacon to get distances.");
+  if (!any) return;
+
+  const rings = d.rings.filter((r, i) => r.heard + r.missed > 0 || i < d.rings.length - 1);
+  const ringName = (r) => `${Math.round(uDist(r.from_km))}–${Math.round(uDist(r.to_km))} ${distUnit()}`;
+  barChart($("#chart-heard-rings"), rings.map((r) => ({
+    label: ringName(r),
+    value: r.share_pct == null ? "" : `${r.share_pct}%`,
+    tip: `${ringName(r)} from you<br>` + (r.share_pct == null ? "Nothing was sent from this distance"
+      : `Heard <strong>${n(r.heard)}</strong> of ${n(r.heard + r.missed)} packets (${r.share_pct}%)`),
+    parts: [{ v: r.share_pct || 0, cls: "rx" }],
+  })), { unit: "%", headroom: 1.15 });
+  $("#chart-heard-rings").hidden = !rings.length;
+
+  const good = d.stations.filter((x) => !x.doubtful), doubt = d.stations.filter((x) => x.doubtful);
+  const dist = (x) => (x.km == null ? '<span class="muted">unknown</span>' : `${fmtDist(x.km)} ${x.bearing}`);
+  $("#hs-table").innerHTML = good.length ? `<table>
+    <thead><tr><th>Station</th><th>Heard direct</th><th>Heard relaying</th><th>Missed</th><th>Share heard</th><th>Last position</th><th>Furthest heard</th><th>First</th><th>Last</th></tr></thead>
+    <tbody>${good.map((x) => `<tr>
+      <td><button class="link" data-station="${esc(x.call)}">${esc(x.call)}</button></td>
+      <td>${n(x.direct)}</td><td>${x.relayed ? n(x.relayed) : "—"}</td><td>${x.missed ? n(x.missed) : "—"}</td>
+      <td>${x.missed ? `${x.share_pct}%` : "—"}</td>
+      <td>${dist(x)}</td><td>${x.far_km == null ? "—" : fmtDist(x.far_km)}</td>
+      <td class="small muted">${x.first_heard ? fmtDateTime(x.first_heard) : ""}</td>
+      <td class="small muted">${x.last_heard ? `${ago(x.last_heard)} ago` : ""}</td></tr>`).join("")}</tbody></table>`
+    : '<div class="empty">Nothing within range yet.</div>';
+  $("#hs-never").innerHTML = d.never_heard.length ? `<table>
+    <thead><tr><th>Station</th><th>Last position</th><th>Packets missed</th><th>Last</th></tr></thead>
+    <tbody>${d.never_heard.map((x) => `<tr>
+      <td><button class="link" data-station="${esc(x.call)}">${esc(x.call)}</button></td>
+      <td>${dist(x)}</td><td>${n(x.missed)}</td>
+      <td class="small muted">${x.last_missed ? `${ago(x.last_missed)} ago` : ""}</td></tr>`).join("")}</tbody></table>`
+    : `<div class="empty">${d.located ? "None. Either every station known to be on the air nearby has been heard at least once, or nothing is reporting them: that takes an APRS-IS connection." : "Set your location in Settings → My beacon to find them."}</div>`;
+  $("#hs-doubt").innerHTML = doubt.length ? `<h3>Set aside <span class="hint">further than the ${n(Math.round(uDist(d.range_km)))} ${distUnit()} this radio is set to believe (Settings → Connections), so most likely relayed without saying so</span></h3>
+    <p class="small">${doubt.map((x) => `<button class="link" data-station="${esc(x.call)}">${esc(x.call)}</button> ${fmtDist(x.far_km)} · ${n(x.heard)} packet${x.heard === 1 ? "" : "s"}`).join(" &nbsp;·&nbsp; ")}</p>` : "";
+}
+$("#hs-conn").addEventListener("change", () => setHeardPref("conn", $("#hs-conn").value));
+$("#hs-months").addEventListener("change", () => setHeardPref("months", $("#hs-months").value));
+$("#hs-map").addEventListener("click", () => {
+  $("#show-heard").checked = true;
+  localStorage.setItem("showHeard", "1");
+  showView("map");
+  loadHeardCells(true);
+});
+
 // Minimal bar chart in SVG: stacked parts, 4px rounded tops, recessive grid, hover tooltip.
-function barChart(el, data, { unit }) {
+function barChart(el, data, { unit, headroom = 1 }) {
   const W = el.clientWidth || 600, H = el.clientHeight || 190, padL = 34, padB = 18, padT = 6;
-  const max = Math.max(1, ...data.map((d) => d.parts.reduce((s, p) => s + p.v, 0)));
+  const max = Math.max(1, ...data.map((d) => d.parts.reduce((s, p) => s + p.v, 0))) * headroom; // room for a label above the tallest bar
   const nice = (m) => { const p = 10 ** Math.floor(Math.log10(m)); return Math.ceil(m / p) * p; };
   const top = nice(max), ih = H - padB - padT, iw = W - padL;
   const bw = iw / data.length, gap = Math.min(2, bw * 0.2);
@@ -2344,6 +2712,7 @@ function barChart(el, data, { unit }) {
       svg += `<path class="bar" fill="var(--series-${p.cls})" d="M${x},${y1 + hgt + (j > 0 ? 0 : 0)} V${y1 + r} Q${x},${y1} ${x + r},${y1} H${x + w - r} Q${x + w},${y1} ${x + w},${y1 + r} V${y1 + hgt} Z"/>`;
       acc += p.v;
     });
+    if (d.value != null) svg += `<text class="val" x="${x + w / 2}" y="${Math.max(padT + 10, y(acc) - 5)}" text-anchor="middle">${esc(d.value)}</text>`;
     svg += `<rect class="hit" x="${padL + i * bw}" y="${padT}" width="${bw}" height="${ih}" data-i="${i}"/>`;
   });
   svg += `</svg>`;
@@ -2394,12 +2763,65 @@ function connectWs() {
 }
 setInterval(() => { if (ws && ws.readyState === 1) ws.send("ping"); }, 25000);
 
+// A page left open keeps running the code it loaded. The server says which build it serves;
+// when that changes, offer a reload (a display left on its own just reloads).
+let pageBuild = null;
+function checkBuild(status) {
+  if (!status?.build) return;
+  if (pageBuild === null) { pageBuild = status.build; return; }
+  if (status.build === pageBuild) return;
+  if (displayMode()) { location.reload(); return; }
+  $("#update-banner").hidden = false;
+}
+$("#update-reload").addEventListener("click", () => location.reload());
+
+// ---- Display mode: just the map, for a screen that is left on. "#display" in the address
+// keeps it across reloads, so a kiosk can be pointed straight at it.
+const displayMode = () => document.body.classList.contains("display-mode");
+function renderDisplayBar() {
+  if (!displayMode()) return;
+  const s = state.status || {};
+  const warn = (s.warnings || []).map((w) => (w.kind === "quiet" ? `${w.name} quiet` : "not repeated")).join(", ");
+  const down = (s.tncs_enabled || 0) - (s.tncs_up || 0);
+  const clock = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  $("#display-text").innerHTML = `<b>${esc(s.mycall || "")}</b> · ${clock} · ${$("#station-count").textContent} heard`
+    + (down > 0 ? ` · <span class="warn">${down} connection${down === 1 ? "" : "s"} offline</span>` : "")
+    + (warn ? ` · <span class="warn">⚠ ${esc(warn)}</span>` : "");
+}
+function setDisplayMode(on, fullscreen = false) {
+  document.body.classList.toggle("display-mode", on);
+  $("#display-bar").hidden = !on;
+  history.replaceState(null, "", on ? "#display" : location.pathname + location.search);
+  if (on) {
+    showView("map"); $("#map-opts").classList.remove("open");
+    if (fullscreen) document.documentElement.requestFullscreen?.().catch(() => {});
+  } else if (document.fullscreenElement) document.exitFullscreen?.();
+  renderDisplayBar();
+  map.redraw();
+}
+$("#display-btn").addEventListener("click", () => setDisplayMode(true, true));
+$("#display-exit").addEventListener("click", () => setDisplayMode(false));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && displayMode()) setDisplayMode(false); });
+// Leaving full screen (Esc does that first) leaves display mode too.
+let wasFullscreen = false;
+document.addEventListener("fullscreenchange", () => {
+  if (wasFullscreen && !document.fullscreenElement && displayMode()) setDisplayMode(false);
+  wasFullscreen = !!document.fullscreenElement;
+});
+document.addEventListener("touchstart", () => document.body.classList.add("display-touch"), { once: true, passive: true });
+// Typing or removing "#display" in the address of a page that is already open.
+window.addEventListener("hashchange", () => {
+  const want = location.hash === "#display";
+  if (want !== displayMode()) setDisplayMode(want);
+});
+setInterval(renderDisplayBar, 20000);
+
 async function loadAll() {
   try {
     const [status, stations, bulletins, objects, packets] = await Promise.all([
-      api("/api/status"), api("/api/stations"), api("/api/bulletins"), api("/api/objects"), api("/api/packets?limit=500"),
+      api("/api/status"), fetchStations(), api("/api/bulletins"), api("/api/objects"), api("/api/packets?limit=500"),
     ]);
-    state.status = status; renderStatus();
+    state.status = status; renderStatus(); checkBuild(status);
     state.stations = new Map(stations.map((s) => [s.name, s]));
     map.setStations(stations);
     applyFilter();
@@ -2426,12 +2848,13 @@ const bcnTxOn = makeConnPicker($("#cfg-bcn-txon"));
 async function init() {
   try {
     const status = await api("/api/status");
-    state.status = status;
+    state.status = status; checkBuild(status);
     await loadLayers();
     const saved = JSON.parse(localStorage.getItem("mapView") || "null");
     if (saved) map.centerOn(saved.lat, saved.lon, null), (map.zoom = saved.zoom);
     else map.centerOn(status.map_default_lat, status.map_default_lon, null), (map.zoom = status.map_default_zoom);
     renderStatus();
+    if (location.hash === "#display") setDisplayMode(true);
   } catch (err) { toast(`Server unreachable: ${err.message}`, true); }
   setInterval(() => {
     localStorage.setItem("mapView", JSON.stringify({ lat: map.center[1], lon: map.center[0], zoom: map.zoom }));

@@ -97,6 +97,15 @@ TOCALLS: dict[str, str] = {
     "AP": "unknown APRS software",
 }
 
+# Tocalls of LoRa APRS trackers, iGates and digipeaters (433 MHz and the like, not 1200-baud
+# packet), from the same database.  Used to tell which of your radios could have heard a packet.
+LORA_TOCALLS: tuple[str, ...] = (
+    "APLAB0", "APLDAG", "APLDG", "APLDH", "APLDI", "APLDL", "APLDM", "APLER", "APLES", "APLETK",
+    "APLFG", "APLFL", "APLG", "APLHB9", "APLHI", "APLHM", "APLHT", "APLIF", "APLJR", "APLLT",
+    "APLO", "APLP1", "APLPIK", "APLPS", "APLRF", "APLRG", "APLRT", "APLT", "APLU0", "APLU1",
+    "APLUL", "APLVGL", "APLXY", "APLZA", "APLZX", "APEP", "APJMF2", "APRFG", "APSFLG", "APSFTL",
+)  # fmt: skip
+
 _VERSION_RE = re.compile(r"^(\d)(\d+)$")
 
 
@@ -117,3 +126,8 @@ def identify(dest: str, extra: dict[str, str] | None = None) -> str | None:
             name = TOCALLS[prefix]
             return name.format(v=_version(call[len(prefix) :])).strip()
     return None
+
+
+def is_lora(dest: str) -> bool:
+    """Was this packet sent by a LoRa APRS device, going by its destination address?"""
+    return dest.split("-")[0].upper().startswith(LORA_TOCALLS)
