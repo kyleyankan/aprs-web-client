@@ -79,7 +79,7 @@ automatically when the container starts.
 | `app/services/kiss.py`, `ax25.py` | KISS framing and AX.25 UI frames (standard library only) |
 | `app/services/aprs.py` | APRS parsing and encoding: positions (plain, compressed, Mic-E), objects, items, messages, bulletins, status, weather, telemetry, queries, PHG, area, multiline and storm data |
 | `app/services/devices.py` | Identifies the sending radio or software from the tocall or Mic-E code |
-| `app/services/tnc.py`, `aprsis.py` | The KISS-over-TCP and APRS-IS connections, each with reconnect |
+| `app/services/tnc.py`, `aprsis.py` | The KISS-over-TCP and APRS-IS connections. Each reconnects, and each notices a link that died without a word: TCP keepalive on KISS, a 90-second read limit on APRS-IS |
 | `app/services/station.py` | The engine: stores what is heard, acks, retries, beacons, alerts, and pushes events to the browser |
 | `app/services/station_config.py` | The settings model behind the Settings page |
 | `app/services/packet_info.py`, `stats.py` | The packet inspector and the Stats page |

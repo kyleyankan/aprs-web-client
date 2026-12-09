@@ -31,6 +31,27 @@ docker compose logs --tail 100 web
 - Check the **Sources** menu in the header hasn't filtered everything out.
 - Check the age filter on the map.
 
+## The TNC connection was lost and came back
+
+A KISS connection says nothing while the channel is quiet, so a link that died without a word
+looks the same as a quiet radio. To tell them apart the app asks the TNC's machine, after every 30
+seconds of silence, whether it is still there. If nothing answers for a minute, or the answer is
+that the connection is no longer known, the app drops the link and connects again five seconds
+later. The log says which it was:
+
+- `lost: the TNC stopped answering`: the TNC's machine, or the network on the way to it, could
+  not be reached.
+- `lost: the TNC no longer knows this connection`: the TNC was restarted while the network was
+  away, or a router between the two forgot the connection. Docker's own address translation
+  counts as such a router: a system update that restarts the host's network service makes it
+  forget the connections of every container on that host.
+- `lost: TNC closed the connection`: the TNC closed it, usually because it was restarted.
+
+One of these now and then is harmless. Packets the TNC received while the link was down are not
+delivered afterwards. If it keeps happening, `aprs_connection_connects_total` on the
+[metrics page](metrics.md) shows how often, and the times in the log usually match something on
+the TNC's machine or on the network.
+
 ## A radio has gone quiet
 
 The header shows **⚠ … quiet** when a radio that is connected hears far less than is usual for
