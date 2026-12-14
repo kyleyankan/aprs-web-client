@@ -1,5 +1,8 @@
 # User guide
 
+This page describes every page of the app. For step-by-step instructions with pictures (sending a
+message, posting a bulletin, placing an object), see [Using the app](using.md).
+
 The tabs across the top (along the bottom on a phone) are the pages of the app. The header also has:
 
 - **The bell:** alerts from your watch list, nearby stations and emergencies, and a note when a
@@ -189,7 +192,9 @@ spotting (APSPOT).
 
 **Groups and nets.** A group is reached through its server, not by its own name. To check in to
 the #APRSThursday net, open **Announcement groups** (ANSRVR) and use **#APRSThursday check-in**,
-which sends `CQ HOTG` and your text. Replies from the group arrive in the ANSRVR conversation.
+which sends `CQ HOTG` and your text. The group's messages then reach you from each sender's own
+callsign, starting `N:HOTG`. [Join the #APRSThursday net](using.md#join-the-aprsthursday-net) has
+the whole procedure.
 
 If you address a message to a group's name (`HOTG`), or to any name without a digit in it, the app
 stops before sending and offers to send it through ANSRVR as a group message. Every amateur

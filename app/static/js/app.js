@@ -773,7 +773,7 @@ const msgGroups = () => (state.cfg?.msg_groups || "").split(",").filter(Boolean)
 const SERVICES = [
   { group: "Groups and nets" },
   { call: "ANSRVR", name: "Announcement groups", doc: "https://newenglanddigitalradio.com/wordpress/index.php/what-to-do-with-aprs/",
-    about: "Message everyone in a named group (e.g. POTA, ISS, JOTA). Sending to a group also joins it; replies arrive from ANSRVR.",
+    about: "Message everyone in a named group (e.g. POTA, ISS, JOTA). Sending to a group also joins it for 12 hours; members' messages then reach you from their own callsigns, starting N: and the group.",
     templates: [["#APRSThursday check-in", "CQ HOTG <message>"], ["Message a group", "CQ <group> <message>"], ["Leave a group", "U <group>"], ["My groups", "L"], ["All groups", "?"], ["Who's in a group", "? <group>"], ["Stay joined quietly", "K <group>"]] },
   { call: "CQSRVR", name: "CQ groups", doc: "https://aprs-is.net/CQSrvr.aspx",
     about: "The original group server. One CQ per group per 30 minutes; you are dropped after 12 hours of inactivity.",
@@ -855,7 +855,7 @@ function renderGroupHint(key, hide) {
   $("#group-hint").innerHTML = `<div class="small">${h.known
     ? `<b>${esc(key)}</b> is ${esc(h.known)}, a group on the ANSRVR server, not a station.`
     : `<b>${esc(key)}</b> doesn't look like a callsign (they all contain a digit). If it is a group, it is reached through the ANSRVR server.`}
-    To reach a group, send <span class="mono">CQ ${esc(key)} your message</span> to <b>ANSRVR</b>. Replies come back in the ANSRVR conversation.</div>
+    To reach a group, send <span class="mono">CQ ${esc(key)} your message</span> to <b>ANSRVR</b>. The group's messages then reach you from each sender's own callsign, starting <span class="mono">N:${esc(key)}</span>.</div>
     <div class="canned-row"><button type="button" class="primary" data-hint="group">Message the group through ANSRVR</button>
     <button type="button" data-hint="station">No, ${esc(key)} is a station</button></div>`;
 }

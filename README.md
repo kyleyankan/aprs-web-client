@@ -27,7 +27,8 @@ Once the containers are built and your map tiles are saved, it works with no int
 - **Phone layout**, a light and dark theme, and browser notifications.
 - **A read-only API** for dashboards, displays and scripts.
 
-The [user guide](docs/user-guide.md) covers each page.
+[Using the app](docs/using.md) shows the everyday jobs step by step, and the
+[user guide](docs/user-guide.md) covers every page.
 
 ## Requirements
 
@@ -56,7 +57,7 @@ Edit `.env` and set at least these three:
 
 | Setting | What to put |
 | --- | --- |
-| `MYCALL` | Your callsign and SSID, e.g. `N0CALL-1`. Leave it as `N0CALL` to receive only. |
+| `MYCALL` | Your own callsign, with an SSID if you use one. Leave it as `N0CALL` to receive only; you can also set it later on the Settings page. |
 | `TNC_HOST`, `TNC_PORT` | Where your TNC listens. The defaults reach Direwolf on the same machine. |
 | `POSTGRES_PASSWORD` | Any password of your choosing for the app's own database. |
 
@@ -69,8 +70,9 @@ docker compose up -d --build
 Open <http://localhost:8000> (or `http://<that machine's address>:8000` from another device).
 The first build takes a few minutes.
 
-Next steps are in [Getting started](docs/getting-started.md): checking the TNC connection, setting
-your beacon, and saving map tiles for offline use.
+[Getting started](docs/getting-started.md) walks through the whole install with pictures: deploying
+it, connecting the TNC, setting your callsign and beacon, and saving map tiles for offline use.
+[Using the app](docs/using.md) then shows how to send messages, post bulletins and place objects.
 
 > **There is no login.** Anyone who can open the page can transmit under your callsign. Keep it on
 > your home network or behind a VPN, and never expose the port to the internet. See
@@ -82,18 +84,20 @@ The repository includes a simulated TNC with a handful of fake stations, objects
 weather and a storm. It needs only Python 3 and nothing goes on air:
 
 ```bash
-python3 scripts/fake_tnc.py --mycall N0CALL-1 --lat 39.8 --lon -98.6
+python3 scripts/fake_tnc.py --mycall N0TEST-1 --lat 39.8 --lon -98.6
 ```
 
-With the default `.env`, the app connects to it on port 8001. Stop the simulator before you connect
+Put the callsign you give the app in place of `N0TEST-1`. With the default `.env`, the app connects
+to it on port 8001. Stop the simulator before you connect
 a real TNC on the same port.
 
 ## Documentation
 
 | Guide | What's in it |
 | --- | --- |
-| [Getting started](docs/getting-started.md) | First run, Direwolf, your callsign and beacon, first message |
-| [User guide](docs/user-guide.md) | Every page of the app |
+| [Getting started](docs/getting-started.md) | Deploying it, connecting a TNC, your callsign and beacon, the transmit switch, with pictures |
+| [Using the app](docs/using.md) | Step by step with pictures: the map, messages, nets and bots, the #APRSThursday net, bulletins, objects, packets, weather, alerts |
+| [User guide](docs/user-guide.md) | Reference for every page of the app |
 | [Configuration](docs/configuration.md) | `.env` settings, the Settings page, connections, APRS-IS |
 | [Offline maps](docs/offline-maps.md) | Saving map tiles, sources, your own tiles |
 | [Running it on a server](docs/server-deployment.md) | Data folders, updating, backups, keeping it private |

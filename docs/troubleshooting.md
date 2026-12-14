@@ -16,7 +16,7 @@ docker compose logs --tail 100 web
 
 ## The TNC shows as not connected
 
-- In **Settings → Connections**, use **Test connection**. "Timed out" means the host is unreachable
+- In **Settings → Connections**, use **Test**. "Timed out" means the host is unreachable
   or the port is filtered; "connection refused" means nothing is listening on that port.
 - Direwolf on the same machine: keep `TNC_HOST=host.docker.internal`. Direwolf must have its KISS
   TCP port enabled (`KISSPORT 8001`).
