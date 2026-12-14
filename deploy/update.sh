@@ -48,6 +48,9 @@ fi
 
 step "Restarting the app"
 docker compose up -d web
+# Start any optional service that is not running yet (such as the Simple map
+# renderer), leaving the containers that already run as they are.
+docker compose up -d --no-recreate
 
 step "Waiting for the app on port $WEB_PORT"
 for _ in $(seq 1 60); do

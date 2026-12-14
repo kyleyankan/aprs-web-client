@@ -139,6 +139,7 @@ Copy `.env.example` to `.env`. Never commit `.env`; it holds your database passw
 | `MBTILES_PATH` | empty | A raster MBTiles file of your own, e.g. `/tiles/region.mbtiles`. |
 | `TILE_CUSTOM_URL` | empty | A tile source you are licensed to download from, as `https://…/{z}/{x}/{y}.png`. |
 | `TILE_CUSTOM_NAME`, `TILE_CUSTOM_ATTRIBUTION`, `TILE_CUSTOM_MAXZOOM` | | Its label, credit line and deepest zoom. |
+| `BASEMAP_DIR` | `./tiles/basemap` | Where the map data for the [simple street map](offline-maps.md#a-simple-street-map) is kept. |
 
 ### API for other programs
 

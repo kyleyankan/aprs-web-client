@@ -1,0 +1,17 @@
+# Optional: a plain street map ("Simple") drawn on your own machine from
+# OpenStreetMap data, so it can be saved for offline use like the built-in maps.
+#
+# 1. Build the map data once:   bash scripts/build_basemap.sh WEST,SOUTH,EAST,NORTH
+# 2. Add this file to COMPOSE_FILE in .env and set the TILE_CUSTOM_* lines
+#    (see .env.example and docs/offline-maps.md).
+# 3. docker compose up -d
+#
+# The renderer publishes no port: only the app reaches it, as http://basemap:8080.
+services:
+  basemap:
+    image: maptiler/tileserver-gl:v5.7.0
+    command: ["--config", "/data/config.json"]
+    volumes:
+      - ${BASEMAP_DIR:-./tiles/basemap}:/data:ro
+    mem_limit: 1g
+    restart: unless-stopped
