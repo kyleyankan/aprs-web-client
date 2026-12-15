@@ -91,6 +91,9 @@ code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
 .tx-toggle.on:hover { filter: brightness(1.1); }
 .tx-toggle.off { background: var(--panel); border-color: var(--muted); color: var(--muted); }
 .tx-toggle.off:hover { border-color: var(--ok); color: var(--ok); }
+.beacon-now { padding: 6px 8px; font-size: 13px; white-space: nowrap; }
+/* Below a wide screen the TX hint gives its room to Beacon now, so the tabs keep theirs. */
+@media (max-width: 1500px) { .tx-toggle span { display: none; } }
 body.tx-off .topbar { box-shadow: inset 0 -3px 0 var(--muted); }
 .banner.off { background: color-mix(in srgb, var(--muted) 22%, var(--panel)); border-bottom: 1px solid var(--border); }
 .bubble.out .link { color: inherit; text-decoration: underline; }
@@ -228,12 +231,13 @@ td.actions button { padding: 2px 8px; font-size: 12px; }
   button.link, .canned button, .sym-picker button, .map-controls button { min-height: 0; }
   .desk-only { display: none; }
 
-  /* ---- header: callsign, alerts, sources, TX */
-  .topbar { gap: 8px; padding: 0 8px; }
+  /* ---- header: callsign, alerts, sources, beacon, TX */
+  .topbar { gap: 6px; padding: 0 8px; }
+  .brand .logo { display: none; } /* the callsign needs the room */
   .brand { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 15px; }
-  .status .label, .tx-toggle span { display: none; }
-  .tx-toggle { padding: 6px 10px; font-size: 13px; }
-  .src-filter > button { max-width: 120px; }
+  .status .label, .tx-toggle span, .beacon-now span { display: none; }
+  .tx-toggle, .beacon-now { padding: 6px 8px; font-size: 13px; }
+  .src-filter > button { max-width: 120px; padding: 5px 6px; }
   .bell-menu, .src-menu { position: fixed; left: 8px; right: 8px; top: 52px; width: auto; max-height: 70dvh; }
 
   /* ---- bottom tab bar with a "More" sheet */

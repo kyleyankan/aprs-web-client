@@ -303,6 +303,7 @@ function renderStatus() {
   renderSourceFilter();
   if (fillHeardControls()) loadHeardCells(); // the radios are known now, or have changed
   if (state.cfg) updateCfgDerived();
+  renderBeaconBtn();
   $("#tx-off-banner").hidden = !configured || !s.tx_paused;
   document.body.classList.toggle("tx-off", configured && !!s.tx_paused);
   const btn = $("#tx-toggle");
@@ -631,7 +632,9 @@ function conversations() {
   const convos = new Map();
   for (const m of [...state.messages.values()].sort((a, b) => new Date(a.ts) - new Date(b.ts))) {
     if (m.direction === "ovh" && !showOvh) continue;
-    if (m.direction !== "out" && !viaMatch(m.via)) continue;
+    // The Sources filter narrows what was overheard.  A message for this station always shows,
+    // whichever connection heard it: hiding it left an unread count with nothing to open.
+    if (m.direction === "ovh" && !viaMatch(m.via)) continue;
     const key = m.direction === "ovh" ? `${m.source}>${m.addressee}` : m.peer;
     const c = convos.get(key) || { key, peer: m.direction === "ovh" ? null : m.peer, ovh: m.direction === "ovh", msgs: [], unread: 0 };
     c.msgs.push(m);
@@ -1710,6 +1713,7 @@ $("#cfg-form").addEventListener("change", updateCfgDerived);
 
 // Things outside the Settings form that depend on the saved settings.
 function cfgChanged() {
+  renderBeaconBtn();
   applyFilter();
   renderConversations();
 }
@@ -1922,6 +1926,36 @@ $("#cfg-bcn-now").onclick = async () => {
     onConfig(r);
     toast(`Beacon sent: ${r.sent}`);
   } catch (err) { toast(err.message, true); }
+};
+// The header's "Beacon now": one position beacon from the saved settings, whether or not the
+// timed beacon is on.
+function renderBeaconBtn() {
+  const btn = $("#beacon-now"), s = state.status, c = state.cfg;
+  const why = !s || !c ? "Loading…"
+    : !(s.tx_configured ?? s.tx_enabled) ? "Set your callsign to transmit"
+    : s.tx_paused ? "Transmit is off"
+    : c.beacon_lat == null || c.beacon_lon == null ? "Set your location in Settings → My beacon first"
+    : "";
+  btn.disabled = !!why || btn.classList.contains("busy");
+  btn.title = why || `Send your position beacon now${c.last_beacon ? ` (last sent ${fmtDateTime(c.last_beacon)})` : ""}`;
+}
+$("#beacon-now").onclick = async () => {
+  const c = state.cfg, btn = $("#beacon-now");
+  if (!c) return;
+  const note = cfgDirty() ? "\n\nThis sends your saved settings, not the unsaved changes in Settings." : "";
+  if (!(await askConfirm(`Transmit your beacon now?\n\n${beaconPacket(c)}${note}`, "Beacon now"))) return;
+  btn.classList.add("busy");
+  btn.disabled = true;
+  try {
+    const r = await api("/api/beacon", { method: "POST" });
+    onConfig(r);
+    toast(`Beacon sent: ${r.sent}`);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.classList.remove("busy");
+    renderBeaconBtn();
+  }
 };
 document.addEventListener("click", (e) => {
   const g = e.target.closest("[data-goto]");

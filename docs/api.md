@@ -34,6 +34,7 @@ Use your server's address in place of `localhost:8000`.
 | `GET /api/v1/objects` | Objects and items heard |
 | `GET /api/v1/stations/{name}` | One station, object or item |
 | `GET /api/v1/messages` | Messages heard |
+| `GET /api/v1/messages.atom` | The same messages as a feed, for a feed reader |
 | `GET /api/v1/bulletins` | Bulletins, announcements and group bulletins heard |
 | `GET /api/v1/links` | Which stations reached each other by radio, and how well |
 | `GET /api/v1/packets` | The raw packets |
@@ -130,10 +131,48 @@ A name that has not been heard answers 404.
 |---|---|
 | `direction` | `heard` (the default: to you, and overheard between others), `in`, `overheard`, `out` (sent by you) or `all` |
 | `call` | Sent by or addressed to this callsign |
-| `q` | Text contains this |
+| `from` | Sent by this callsign |
+| `to` | Addressed to this callsign |
+| `q` | Text contains this. Capitals do not matter. |
+
+A callsign is matched whole, so `from=W1AW` leaves out `W1AW-9`. Put a `*` where anything may
+stand: `from=W1AW*` takes every SSID of W1AW, `from=*-9` every station ending in -9, `to=K3*`
+everything addressed to a K3 callsign. Options add up: each one narrows the list further.
+
+```bash
+curl "http://localhost:8000/api/v1/messages?to=ANSRVR&since=24h"
+curl "http://localhost:8000/api/v1/messages?from=W1AW*&q=net"
+```
 
 Each item has `ts`, `direction` (`in`, `overheard` or `out`), `from`, `to`, `text`, `msgno`,
 `status` and `via`.
+
+### As a feed
+
+`/api/v1/messages.atom` gives the same messages as an Atom feed, newest first. Paste the address
+into a feed reader, or into anything else that follows feeds, and new messages turn up there as
+they are heard.
+
+It takes every option above, plus `since`, `via` and `limit`, so one address is one filtered feed:
+
+| Address | Feed |
+|---|---|
+| `/api/v1/messages.atom` | Everything heard: to you, and overheard between others |
+| `/api/v1/messages.atom?direction=in` | Only messages addressed to you |
+| `/api/v1/messages.atom?to=ANSRVR` | What stations nearby send to the ANSRVR groups |
+| `/api/v1/messages.atom?q=skywarn` | Anything that mentions Skywarn |
+| `/api/v1/messages.atom?from=W1AW*&via=tnc1` | From W1AW, heard on your radio |
+
+Each entry is titled `FROM → TO: text`, has the sender as its author, the time it was heard, and
+`in`, `overheard` or `out` as its category. The feed's subtitle spells out the filter. `limit` is
+100 unless you set it.
+
+An entry keeps the same id from one request to the next and under every filter, so a reader shows
+each message once. Messages leave the feed when the app forgets them: overheard messages are kept
+for `OVERHEARD_RETENTION_DAYS`, 14 days unless you change it.
+
+If you have set `API_KEY`, give the reader the address with `?key=your-key` on it. The feed leaves
+the key out of the address it reports as its own.
 
 ## Bulletins
 

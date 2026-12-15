@@ -8,7 +8,9 @@ The tabs across the top (along the bottom on a phone) are the pages of the app. 
 - **The bell:** alerts from your watch list, nearby stations and emergencies, and a note when a
   radio goes quiet.
 - **Sources:** shown when you have more than one connection. Tick the ones you want to look at;
-  every page follows it.
+  every page follows it. Messages sent to you always show, whichever connection heard them.
+- **Beacon now:** sends your saved position beacon straight away. It shows the packet and asks
+  first, and it needs a position set under Settings, My beacon.
 - **TX:** the master transmit switch. Off means nothing at all is sent.
 - **The status dot:** green when your connections are up, amber when one is down or something
   needs a look.

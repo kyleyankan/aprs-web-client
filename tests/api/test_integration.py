@@ -459,6 +459,22 @@ async def test_beacon_on_save_and_beacon_now(env: tuple[httpx.AsyncClient, TncSt
     assert (await client.post("/api/beacon")).status_code == 403
 
 
+async def test_beacon_now_with_timed_beacon_off(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    """The header's "Beacon now" sends the saved beacon on demand, with no timer running."""
+    client, stub, _ = env
+    cfg = (await client.get("/api/config")).json()
+    r = await client.put("/api/config", json={**cfg, **BEACON, "beacon_enabled": False})
+    assert r.status_code == 200
+    await no_tx(stub, 2.5)  # nothing goes out by itself
+    r = await client.post("/api/beacon")
+    assert r.status_code == 200
+    state = r.json()
+    assert state["sent"] == "=4007.40N/07525.93W-Home QTH"
+    assert (await stub.next_tx()).info == state["sent"]
+    assert state["last_beacon"] and state["next_beacon"] is None  # and no timer was started
+    await no_tx(stub, 2.5)
+
+
 async def test_beacon_now_requires_location(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
     client, _, _ = env
     r = await client.post("/api/beacon")
@@ -1358,6 +1374,72 @@ async def test_v1_api_lists_what_was_heard(env: tuple[httpx.AsyncClient, TncStub
     # Read-only: nothing under /api/v1 accepts a change.
     for method in ("post", "put", "delete"):
         assert (await getattr(client, method)("/api/v1/stations")).status_code == 405
+
+
+async def test_v1_message_feed_and_filters(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    from xml.etree import ElementTree as ET
+
+    from app.api.v1 import _xml_text
+
+    client, stub, station = env
+    await stub.send("W1AW", f":{station.mycall:<9}:hello there{{01")
+    await stub.send("W2ABC", ":W3XYZ    :between two others{07")
+    await stub.send("K3ABC-9", ":W3XYZ    :net at 8 & <b>bring</b> 100%{08")
+
+    async def heard() -> bool:
+        return bool((await client.get("/api/v1/messages")).json()["count"] == 3)
+
+    await eventually(heard)
+
+    async def count(query: str) -> int:
+        r = await client.get(f"/api/v1/messages?{query}")
+        assert r.status_code == 200, query
+        return int(r.json()["count"])
+
+    assert await count("from=w2abc") == 1 and await count("to=W3XYZ") == 2
+    assert await count("from=K3*") == 1 and await count("from=*-9") == 1 and await count("call=w3*") == 2
+    assert await count("from=K3ABC") == 0  # a whole callsign, not a prefix
+    assert await count("to=W3XYZ&from=w2abc&q=TWO") == 1
+    assert await count("q=100%25") == 1 and await count("q=_") == 0  # % and _ are taken as written
+
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    r = await client.get("/api/v1/messages.atom")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/atom+xml")
+    feed = ET.fromstring(r.content)
+    assert feed.tag == "{http://www.w3.org/2005/Atom}feed"
+    assert feed.findtext("a:title", namespaces=ns) == f"APRS messages at {station.mycall}"
+    assert feed.findtext("a:id", namespaces=ns) and feed.findtext("a:updated", namespaces=ns)
+    entries = feed.findall("a:entry", ns)
+    assert [e.findtext("a:author/a:name", namespaces=ns) for e in entries] == ["K3ABC-9", "W2ABC", "W1AW"]
+    newest = entries[0]
+    assert newest.findtext("a:title", namespaces=ns) == "K3ABC-9 \u2192 W3XYZ: net at 8 & <b>bring</b> 100%"
+    assert newest.findtext("a:content", namespaces=ns) == "net at 8 & <b>bring</b> 100%"
+    assert newest.find("a:category", ns).get("term") == "overheard"  # type: ignore[union-attr]
+    assert entries[2].find("a:category", ns).get("term") == "in"  # type: ignore[union-attr]
+    ids = [e.findtext("a:id", namespaces=ns) for e in entries]
+    assert len(set(ids)) == 3 and all(i and i.startswith("urn:uuid:") for i in ids)
+
+    # The same options as the list, and the same entry ids whatever the filter.
+    r = await client.get("/api/v1/messages.atom?to=w3xyz&limit=1")
+    one = ET.fromstring(r.content)
+    assert [e.findtext("a:id", namespaces=ns) for e in one.findall("a:entry", ns)] == ids[:1]
+    assert "to W3XYZ" in (one.findtext("a:subtitle", namespaces=ns) or "")
+    assert one.findtext("a:id", namespaces=ns) != feed.findtext("a:id", namespaces=ns)
+    empty = ET.fromstring((await client.get("/api/v1/messages.atom?from=nobody")).content)
+    assert empty.findall("a:entry", ns) == [] and empty.findtext("a:updated", namespaces=ns)
+    for bad in ("direction=sideways", "since=yesterday", "limit=0"):
+        assert (await client.get(f"/api/v1/messages.atom?{bad}")).status_code == 422, bad
+
+    # With a key set the feed needs it, and never repeats it in its own address.
+    station.settings.api_key = "s3cret"
+    assert (await client.get("/api/v1/messages.atom")).status_code == 401
+    r = await client.get("/api/v1/messages.atom?key=s3cret&to=W3XYZ")
+    assert r.status_code == 200 and "s3cret" not in r.text
+    link = ET.fromstring(r.content).find("a:link[@rel='self']", ns)
+    assert link is not None and link.get("href", "").endswith("/api/v1/messages.atom?to=W3XYZ")
+
+    # Anything off the air can be in a message; XML cannot carry all of it.
+    assert _xml_text("ok\x01\x0b bell\x07 tab\t") == "ok\ufffd\ufffd bell\ufffd tab\t"
 
 
 async def test_v1_api_key_and_cross_origin(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:

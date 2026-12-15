@@ -190,6 +190,10 @@ Some objects carry a shape in `area`:
 `direction` is `in` (addressed to this station), `overheard` (between two others) or `out` (sent by
 this station). The default lists `in` and `overheard`; `direction=all` adds `out`.
 
+Filter with `from`, `to` or `call` (either one), where `*` stands for anything (`from=W1AW*`), and
+with `q` for words in the text. `GET /api/v1/messages.atom` takes the same options and answers an
+Atom feed instead of JSON, for anything that follows feeds.
+
 ### A bulletin: `GET /api/v1/bulletins`
 
 ```json

@@ -319,7 +319,7 @@ If the dot at the top right is not green, or nothing arrives, see
 
 ### Is anyone hearing you?
 
-1. In Settings, under My beacon, click **Beacon now**.
+1. Click **Beacon now** in the header.
 2. Open **Packets**. Your own packet is at the top of the list, with an up arrow (⬆) for sent.
 3. If a digipeater in range repeats it, your radio hears the copy. Open **Stats** and look at
    **Who hears me**, which lists the digipeaters and iGates that passed your packets on.

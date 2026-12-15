@@ -5,6 +5,7 @@
     GET /api/v1/objects         objects and items heard
     GET /api/v1/stations/{name} one station, object or item (optionally with its track)
     GET /api/v1/messages        messages heard (to us, and overheard between others)
+    GET /api/v1/messages.atom   the same messages as a feed, for a feed reader
     GET /api/v1/bulletins       bulletins, announcements and group bulletins heard
     GET /api/v1/links           which stations reached each other by radio, and how well
     GET /api/v1/packets         the raw packets, newest first
@@ -19,8 +20,12 @@ from __future__ import annotations
 
 import re
 import secrets
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Annotated, Any
+from urllib.parse import urlencode
+from xml.etree import ElementTree as ET
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func, or_, select
@@ -273,6 +278,7 @@ async def index(s: SessionDep, station: StationDep) -> dict[str, Any]:
             "objects": "/api/v1/objects",
             "one station or object": "/api/v1/stations/{name}",
             "messages": "/api/v1/messages",
+            "messages as a feed (Atom)": "/api/v1/messages.atom",
             "bulletins": "/api/v1/bulletins",
             "links": "/api/v1/links",
             "packets": "/api/v1/packets",
@@ -372,9 +378,48 @@ async def one(
     return out
 
 
-@router.get("/messages")
-async def messages(
-    s: SessionDep,
+@dataclass(frozen=True)
+class MessageFilter:
+    """The options that pick messages, shared by the list and the feed."""
+
+    since: str | None
+    direction: str
+    call: str | None
+    sender: str | None
+    to: str | None
+    q: str | None
+    via: str | None
+
+    def describe(self) -> str:
+        """The filter in words, for the feed's subtitle."""
+        parts = [
+            {
+                "heard": "to this station and overheard",
+                "in": "to this station",
+                "overheard": "overheard between others",
+                "out": "sent by this station",
+                "all": "heard and sent",
+            }[self.direction]
+        ]
+        if self.call:
+            parts.append(f"from or to {self.call.strip().upper()}")
+        if self.sender:
+            parts.append(f"from {self.sender.strip().upper()}")
+        if self.to:
+            parts.append(f"to {self.to.strip().upper()}")
+        if self.q:
+            parts.append(f'text contains "{self.q.strip()}"')
+        if self.via:
+            parts.append(f"heard on {', '.join(_ids(self.via))}")
+        if self.since:
+            parts.append(f"since {self.since.strip()}")
+        return "; ".join(parts)
+
+
+_CALL_HELP = "a callsign, or a pattern with * such as K3* or *-9"
+
+
+def _message_filter(
     since: Since = None,
     direction: Annotated[
         str,
@@ -384,34 +429,65 @@ async def messages(
         ),
     ] = "heard",
     call: Annotated[
-        str | None, Query(max_length=16, description="sent by or addressed to this callsign")
+        str | None, Query(max_length=16, description=f"sent by or addressed to this: {_CALL_HELP}")
     ] = None,
+    sender: Annotated[
+        str | None, Query(alias="from", max_length=16, description=f"sent by this: {_CALL_HELP}")
+    ] = None,
+    to: Annotated[str | None, Query(max_length=16, description=f"addressed to this: {_CALL_HELP}")] = None,
     q: Annotated[str | None, Query(max_length=67, description="text contains this")] = None,
     via: Via = None,
-    limit: Limit = 500,
-) -> dict[str, Any]:
-    """Messages heard, newest first: those addressed to this station and those overheard between others."""
+) -> MessageFilter:
+    return MessageFilter(since, direction, call, sender, to, q, via)
+
+
+MessageFilterDep = Annotated[MessageFilter, Depends(_message_filter)]
+
+
+def _call_is(column: Any, value: str) -> Any:
+    """A condition for "this callsign", where * in the value stands for anything."""
+    wanted = value.strip().upper()
+    if "*" not in wanted:
+        return func.upper(column) == wanted
+    pattern = wanted.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("*", "%")
+    return func.upper(column).like(pattern, escape="\\")
+
+
+async def _messages(s: AsyncSession, f: MessageFilter) -> list[Message]:
+    """The messages a filter picks, newest first, at most MAX_LIMIT of them."""
     query = select(Message)
-    wanted = {"heard": ("in", "ovh"), "in": ("in",), "overheard": ("ovh",), "out": ("out",)}.get(direction)
+    wanted = {"heard": ("in", "ovh"), "in": ("in",), "overheard": ("ovh",), "out": ("out",)}.get(f.direction)
     if wanted:
         query = query.where(Message.direction.in_(wanted))
-    when = _since(since)
+    when = _since(f.since)
     if when is not None:
         query = query.where(Message.ts >= when)
-    if call:
-        c = call.strip().upper()
-        query = query.where(or_(func.upper(Message.source) == c, func.upper(Message.addressee) == c))
-    if q:
-        query = query.where(func.upper(Message.text).contains(q.strip().upper()))
-    heard_on = _heard_on(Message.via, via)
+    if f.call and f.call.strip():
+        query = query.where(or_(_call_is(Message.source, f.call), _call_is(Message.addressee, f.call)))
+    if f.sender and f.sender.strip():
+        query = query.where(_call_is(Message.source, f.sender))
+    if f.to and f.to.strip():
+        query = query.where(_call_is(Message.addressee, f.to))
+    if f.q and f.q.strip():
+        query = query.where(func.upper(Message.text).contains(f.q.strip().upper(), autoescape=True))
+    heard_on = _heard_on(Message.via, f.via)
     if heard_on is not None:
         query = query.where(heard_on)
-    rows = list((await s.execute(query.order_by(Message.ts.desc()).limit(MAX_LIMIT))).scalars())
-    names = {"in": "in", "ovh": "overheard", "out": "out"}
+    query = query.order_by(Message.ts.desc(), Message.id.desc()).limit(MAX_LIMIT)
+    return list((await s.execute(query)).scalars())
+
+
+_DIRECTIONS = {"in": "in", "ovh": "overheard", "out": "out"}
+
+
+@router.get("/messages")
+async def messages(s: SessionDep, f: MessageFilterDep, limit: Limit = 500) -> dict[str, Any]:
+    """Messages heard, newest first: those addressed to this station and those overheard between others."""
+    rows = await _messages(s, f)
     items = [
         {
             "ts": m.ts.isoformat(),
-            "direction": names.get(m.direction, m.direction),
+            "direction": _DIRECTIONS.get(m.direction, m.direction),
             "from": m.source,
             "to": m.addressee,
             "text": m.text,
@@ -422,6 +498,68 @@ async def messages(
         for m in rows
     ]
     return _page(items[:limit], total=len(items))
+
+
+_ATOM = "http://www.w3.org/2005/Atom"
+ET.register_namespace("", _ATOM)
+# Characters XML 1.0 cannot carry; packets off the air can hold any of them.
+_NOT_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def _xml_text(value: str) -> str:
+    return _NOT_XML.sub("\ufffd", value)
+
+
+def _feed_id(*parts: object) -> str:
+    """A stable id for a feed or one of its entries."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, "aprs-web-client:" + ":".join(str(p) for p in parts)).urn
+
+
+@router.get(
+    "/messages.atom",
+    response_class=Response,
+    responses={200: {"content": {"application/atom+xml": {}}, "description": "the messages, as a feed"}},
+)
+async def messages_feed(
+    request: Request,
+    s: SessionDep,
+    station: StationDep,
+    f: MessageFilterDep,
+    limit: Annotated[int, Query(ge=1, le=MAX_LIMIT, description=f"most entries (1 to {MAX_LIMIT})")] = 100,
+) -> Response:
+    """The messages as an Atom feed, newest first, for a feed reader or anything else that follows
+    feeds. It takes the same options as /api/v1/messages, so one address is one filtered feed."""
+    rows = (await _messages(s, f))[:limit]
+    # The feed's own address, without the key: readers show it and pass it around.
+    kept = [(k, v) for k, v in request.query_params.multi_items() if k != "key"]
+    here = str(request.url.replace(query=urlencode(kept)))
+
+    feed = ET.Element(f"{{{_ATOM}}}feed")
+
+    def add(parent: ET.Element, tag: str, text: str | None = None, **attrs: str) -> ET.Element:
+        el = ET.SubElement(parent, f"{{{_ATOM}}}{tag}", attrs)
+        if text is not None:
+            el.text = _xml_text(text)
+        return el
+
+    add(feed, "title", f"APRS messages at {station.mycall}")
+    add(feed, "subtitle", f.describe())
+    add(feed, "id", _feed_id("feed", station.mycall, sorted(kept), limit))
+    add(feed, "updated", (rows[0].ts if rows else utcnow()).isoformat())
+    add(feed, "link", rel="self", type="application/atom+xml", href=here)
+    add(feed, "link", rel="alternate", type="text/html", href=str(request.base_url))
+    add(feed, "generator", "aprs-web-client")
+    for m in rows:
+        entry = add(feed, "entry")
+        add(entry, "id", _feed_id("message", station.mycall, m.id))
+        add(entry, "title", f"{m.source} \u2192 {m.addressee}: {m.text}")
+        add(entry, "updated", m.ts.isoformat())
+        add(entry, "published", m.ts.isoformat())
+        add(add(entry, "author"), "name", m.source)
+        add(entry, "category", term=_DIRECTIONS.get(m.direction, m.direction))
+        add(entry, "content", m.text, type="text")
+    body = ET.tostring(feed, encoding="utf-8", xml_declaration=True)
+    return Response(body, media_type="application/atom+xml; charset=utf-8")
 
 
 @router.get("/bulletins")

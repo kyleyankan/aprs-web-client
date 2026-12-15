@@ -11,7 +11,7 @@ For a description of every control on every page, see the [user guide](user-guid
 
 ## Around the screen
 
-![The header: callsign, the tabs, the bell, Sources, the TX switch and the connection status](images/using/header.png)
+![The header: callsign, the tabs, the bell, Sources, Beacon now, the TX switch and the connection status](images/using/header.png)
 
 | Part | What it does |
 | --- | --- |
@@ -19,6 +19,7 @@ For a description of every control on every page, see the [user guide](user-guid
 | **The tabs** | The pages of the app. A red number on **Messages** or **Bulletins** counts what you have not read yet. |
 | **The bell** | Alerts: watched callsigns, new stations nearby, emergencies, and warnings about your own station. |
 | **Sources** | Shown when you have more than one connection. Limits every page to the connections you tick. |
+| **Beacon now** | Sends your position beacon straight away, after showing you the packet. See [Your own beacon](#your-own-beacon). |
 | **TX** | The master transmit switch. Click it and nothing more is sent until you turn it back on. |
 | **The dot** | Green: connections up. Red: none connected. Amber: one is down, or something needs a look. |
 
@@ -288,9 +289,14 @@ Your objects are listed under **My objects**:
 
 ## Your own beacon
 
-Your position beacon goes out by itself on the schedule you set. To send one now, open
-**Settings** and click **Beacon now** under My beacon. [Getting started](getting-started.md#3-your-beacon)
-covers setting it up.
+Your position beacon goes out by itself on the schedule you set. To send one now, click
+**Beacon now** in the header (the 📶 button on a phone). It shows the exact packet and asks before
+it transmits, then sends your saved beacon on the connections you chose for it. It works with the
+timed beacon switched off too, as long as a position is set, and the next timed beacon is counted
+from the one you just sent.
+
+The **Beacon now** button in Settings, under My beacon, sends what is in the form instead, saved or
+not. [Getting started](getting-started.md#3-your-beacon) covers setting it up.
 
 ## Packets
 
@@ -361,6 +367,8 @@ them and handles a packet heard on more than one only once.
 **Sources** limits every page to the connections you tick:
 
 <img src="images/using/sources.png" alt="The Sources menu with two connections, TNC and APRS-IS, and Show all" width="228">
+
+Messages sent to you, and your own, always show, whichever connection heard them.
 
 When more than one connection can transmit, the forms for messages, bulletins, objects and your
 beacon each get a **Send on** choice: all of them, or just one.
