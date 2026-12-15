@@ -171,7 +171,7 @@ main { flex: 1; min-height: 0; position: relative; }
 .bubble.out { background: var(--bubble-out); color: var(--bubble-out-fg); align-self: flex-end; }
 .bubble.ovh { border: 1px dashed var(--border); background: transparent; }
 .bubble.out .pill { background: rgba(255,255,255,.2); color: inherit; }
-.bubble .when { font-size: 11px; opacity: .7; margin-top: 2px; display: flex; gap: 6px; justify-content: flex-end; }
+.bubble .when { font-size: 11px; opacity: .7; margin-top: 2px; display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 .bubble .from { font-size: 11px; font-weight: 700; opacity: .8; }
 .day-sep { align-self: center; font-size: 11px; color: var(--muted); margin: 8px 0; }
 .compose { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--border); background: var(--panel); }

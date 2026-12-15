@@ -9,6 +9,7 @@ The tabs across the top (along the bottom on a phone) are the pages of the app. 
   radio goes quiet.
 - **Sources:** shown when you have more than one connection. Tick the ones you want to look at;
   every page follows it. Messages sent to you always show, whichever connection heard them.
+  With more than one connection, each message and bulletin says which ones heard it.
 - **Beacon now:** sends your saved position beacon straight away. It shows the packet and asks
   first, and it needs a position set under Settings, My beacon.
 - **TX:** the master transmit switch. Off means nothing at all is sent.

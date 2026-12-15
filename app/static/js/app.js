@@ -119,6 +119,9 @@ function viaMatch(via) {
   return ids.some((id) => state.sources.has(id));
 }
 const viaLabel = (via) => (via || "").split(",").filter(Boolean).map(connName).join(", ");
+// "heard on VHF, APRS-IS" for a message or bulletin: said only when there is more than one
+// connection to tell apart.
+const viaNote = (via, verb = "heard on") => (connections().length > 1 && via ? `${verb} ${viaLabel(via)}` : "");
 const sourcesParam = () => (state.sources ? `&via=${encodeURIComponent([...state.sources].join(","))}` : "");
 
 function renderSourceFilter() {
@@ -742,10 +745,11 @@ function renderThread() {
       ? ` <button class="link small" data-resend="${m.id}">resend</button>` : "";
     const stop = m.direction === "out" && m.status === "pending"
       ? ` <button class="link small stop-retry" data-cancel="${m.id}" title="Stop retrying this message">stop</button>` : "";
+    const on = viaNote(m.via, m.direction === "out" ? "sent on" : "heard on");
     return `${sep}<div class="bubble ${cls}">
       ${m.direction === "ovh" ? `<div class="from">${esc(m.source)} → ${esc(m.addressee)}</div>` : isGroup && m.direction === "in" ? `<div class="from">${esc(m.source)}</div>` : ""}
       <div>${esc(m.text)}</div>
-      <div class="when">${fmtTime(m.ts)}${m.direction === "out" && m.path != null ? ` · ${esc(pathLabel(m.path))}` : ""} ${status}${stop}${resend}</div></div>`;
+      <div class="when">${fmtTime(m.ts)}${m.direction === "out" && m.path != null ? ` · ${esc(pathLabel(m.path))}` : ""}${on ? ` · ${esc(on)}` : ""} ${status}${stop}${resend}</div></div>`;
   }).join("") || '<div class="empty" style="align-self:center">No messages yet. Say hello!</div>';
   if (atBottom) thread.scrollTop = thread.scrollHeight;
 }
@@ -1037,7 +1041,7 @@ function renderBulletins() {
       <tr><td class="mono">BLN${esc(b.bln_id)}${esc(b.group)}</td>
       <td><button class="link" data-call="${esc(b.source)}">${esc(b.source)}</button></td>
       <td>${esc(b.text)}</td>
-      <td class="small muted" title="first ${fmtDateTime(b.first_heard)}">${ago(b.last_heard)} ago${b.heard_count > 1 ? ` ×${b.heard_count}` : ""}</td></tr>`).join("")}
+      <td class="small muted" title="first ${fmtDateTime(b.first_heard)}">${ago(b.last_heard)} ago${b.heard_count > 1 ? ` ×${b.heard_count}` : ""}${viaNote(b.via, "on") ? `<div>${esc(viaNote(b.via, "on"))}</div>` : ""}</td></tr>`).join("")}
     </tbody></table>` : '<div class="empty">Nothing heard.</div>';
   $("#bln-heard").innerHTML = table(heard.filter((b) => blnKindOf(b) === "bulletin"));
   $("#ann-heard").innerHTML = table(heard.filter((b) => blnKindOf(b) === "announcement"));

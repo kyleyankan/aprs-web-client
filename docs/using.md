@@ -364,6 +364,9 @@ each warning appears.
 With several connections, such as two radios, or a radio and APRS-IS, the app listens on all of
 them and handles a packet heard on more than one only once.
 
+Each message and bulletin then says where it came from: "heard on VHF", or "heard on VHF, APRS-IS"
+when more than one connection heard it. Your own messages say which connection sent them.
+
 **Sources** limits every page to the connections you tick:
 
 <img src="images/using/sources.png" alt="The Sources menu with two connections, TNC and APRS-IS, and Show all" width="228">
