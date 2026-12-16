@@ -55,6 +55,11 @@ class ComebackPlugin(Plugin):
     name = "comeback"
     title = "Comeback alerts"
     description = "Alerts you when a watched callsign is heard again after a long silence."
+    internet = (
+        "Hears the callsigns it follows anywhere in the world through an APRS-IS connection. "
+        "Without one it still alerts, but only for what your own radios hear."
+    )
+    internet_required = False
 
     async def start(self) -> None:
         try:

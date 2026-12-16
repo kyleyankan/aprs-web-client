@@ -236,6 +236,9 @@ class PluginManager:
                     "name": entry.name,
                     "title": (cls.title if cls else "") or entry.name,
                     "description": cls.description if cls else "",
+                    # "required", "optional" or "" (none), and what it is used for.
+                    "internet": _internet(cls),
+                    "internet_note": str(cls.internet).strip() if cls else "",
                     "source": entry.source,
                     "enabled": entry.name in self.enabled,
                     "state": entry.state,
@@ -248,6 +251,12 @@ class PluginManager:
                 }
             )
         return {"enabled": self.enabled, "dir": str(self.plugins_dir or ""), "plugins": out}
+
+
+def _internet(cls: type[Plugin] | None) -> str:
+    if cls is None or not str(cls.internet).strip():
+        return ""
+    return "required" if cls.internet_required else "optional"
 
 
 def _describe(exc: BaseException) -> str:

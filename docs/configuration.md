@@ -172,6 +172,9 @@ Copy `.env.example` to `.env`. Never commit `.env`; it holds your database passw
 | `PLUGINS_DIR` | `plugins` | The folder your own plugins are loaded from. |
 | `TELEGRAM_...` | | The Telegram bridge's settings: see [Plugins](plugins.md#settings). |
 | `COMEBACK_...` | | The comeback alerts' settings: see [Plugins](plugins.md#comeback-alerts). |
+| `DIGIWATCH_...` | | The digipeater watch's settings: see [Plugins](plugins.md#digipeater-watch). |
+| `COVERAGE_...` | | The noise and coverage watch's settings: see [Plugins](plugins.md#noise-and-coverage-watch). |
+| `DIGEST_...` | | The daily digest's settings: see [Plugins](plugins.md#daily-digest). |
 
 ### Containers
 

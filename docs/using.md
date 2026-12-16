@@ -16,7 +16,7 @@ For a description of every control on every page, see the [user guide](user-guid
 | Part | What it does |
 | --- | --- |
 | **Your callsign** | Top left. It reads `N0CALL` until you set one. |
-| **The tabs** | The pages of the app. A red number on **Messages** or **Bulletins** counts what you have not read yet. |
+| **The tabs** | The pages of the app. A red number on **Messages** or **Bulletins** counts what you have not read yet. When the window is too narrow for all of them, the ones that do not fit move into a **More** menu at the end of the row. |
 | **The bell** | Alerts: watched callsigns, new stations nearby, emergencies, and warnings about your own station. |
 | **Sources** | Shown when you have more than one connection. Limits every page to the connections you tick. |
 | **Beacon now** | Sends your position beacon straight away, after showing you the packet. See [Your own beacon](#your-own-beacon). |
@@ -33,13 +33,17 @@ Everything heard with a position: stations, objects and items.
   and heading, comment, the path its packet took, the radio or software it uses, and its recent
   packets. **Message** starts a conversation with it.
 - **Hover a marker** to trace the route its last packet took to reach you.
-- **The list on the left** can be searched. The box beside the search sets how far back to show,
-  from 1 hour to everything, and the tick boxes show or hide stations, objects, weather stations
-  and digipeaters.
+- **The list on the left** can be searched, and the tick boxes show or hide stations, objects,
+  weather stations and digipeaters.
+- **Last heard**, under Layers, sets how long ago a station or object may have been heard and
+  still be shown, on the map and in the list: from 30 minutes to everything, 3 hours unless you
+  change it. Anything silent for longer drops off by itself, which is how an object that is no
+  longer being sent (a weather warning that has ended, for one) leaves the map. Your own objects
+  always stay. The choice is remembered by the browser.
 - **Fit all** zooms to everything in the list.
-- **Layers**, at the top left of the map, holds the basemap, the dark map, the **Tracks** slider
-  (where things have been, from 15 minutes back to 7 days), **Links** between stations and
-  **Heard from**, which shows where your radio really hears from.
+- **Layers**, at the top left of the map, holds the basemap, the dark map, **Last heard**, the
+  **Tracks** slider (where things have been, from 15 minutes back to 7 days), **Links** between
+  stations and **Heard from**, which shows where your radio really hears from.
 - Lines and shaded shapes are drawn by objects that describe an area: a weather watch, a road
   closure, the wind radii of a storm.
 

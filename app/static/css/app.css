@@ -74,8 +74,9 @@ code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
   background: var(--panel); border-bottom: 1px solid var(--border); flex-shrink: 0;
 }
 .brand { font-size: 16px; white-space: nowrap; }
-.tabs { display: flex; gap: 2px; flex: 1; overflow-x: auto; }
-.tab { border: none; background: none; padding: 12px 12px; border-bottom: 2px solid transparent; border-radius: 0; white-space: nowrap; }
+.tabs { display: flex; gap: 2px; flex: 1; min-width: 0; position: relative; }
+.tab { border: none; background: none; padding: 12px 11px; border-bottom: 2px solid transparent; border-radius: 0; white-space: nowrap; }
+.tab:hover { color: var(--accent); }
 .tab.active { border-bottom-color: var(--accent); color: var(--accent); font-weight: 600; }
 .badge { background: var(--bad); color: #fff; border-radius: 10px; padding: 0 6px; font-size: 11px; font-weight: 700; margin-left: 4px; }
 .status { display: flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
@@ -92,8 +93,12 @@ code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
 .tx-toggle.off { background: var(--panel); border-color: var(--muted); color: var(--muted); }
 .tx-toggle.off:hover { border-color: var(--ok); color: var(--ok); }
 .beacon-now { padding: 6px 8px; font-size: 13px; white-space: nowrap; }
-/* Below a wide screen the TX hint gives its room to Beacon now, so the tabs keep theirs. */
+/* As the window narrows the header's buttons give their room to the tabs, a step at a time:
+   the TX hint, then the words of "Beacon now", then the connection status text (the dot and
+   its tooltip stay). */
 @media (max-width: 1500px) { .tx-toggle span { display: none; } }
+@media (max-width: 1450px) { .beacon-now span { display: none; } .topbar { gap: 10px; } }
+@media (max-width: 1150px) { .status .label { display: none; } }
 body.tx-off .topbar { box-shadow: inset 0 -3px 0 var(--muted); }
 .banner.off { background: color-mix(in srgb, var(--muted) 22%, var(--panel)); border-bottom: 1px solid var(--border); }
 .bubble.out .link { color: inherit; text-decoration: underline; }
@@ -228,7 +233,22 @@ td.actions button { padding: 2px 8px; font-size: 12px; }
 
 /* Phone-only pieces are hidden on desktop. */
 .tabs-more { display: contents; }
-.more-btn, .side-handle, .map-opts-btn, .back-btn, .tab .ico { display: none; }
+.more-btn, .side-handle, .map-opts-btn, .back-btn, .tab .ico, .tabs-spill { display: none; }
+
+/* Desktop: tabs that do not fit across the header go in a "More" menu (fitTabs in app.js). */
+@media (min-width: 761px) {
+  .tabs.spilled .more-btn { display: block; flex: none; }
+  /* Not even one tab fits beside it: the button itself may shorten its label. */
+  .tabs.tight .more-btn { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .more-btn::after { content: " ▾"; }
+  .tabs.open .tabs-spill {
+    display: flex; flex-direction: column; position: absolute; top: 100%; z-index: 60; min-width: 190px;
+    padding: 6px; background: var(--panel); border: 1px solid var(--border); border-top: none;
+    border-radius: 0 0 8px 8px; box-shadow: 0 8px 20px rgba(0,0,0,.25);
+  }
+  .tabs-spill .tab { text-align: left; padding: 9px 12px; border-bottom: none; border-radius: 6px; }
+  .tabs-spill .tab:hover, .tabs-spill .tab.active { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+}
 
 @media (max-width: 760px) {
   body { height: 100dvh; }

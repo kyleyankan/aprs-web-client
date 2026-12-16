@@ -203,14 +203,17 @@ class AprsStation:
                 await self._sync_tncs()
             await self.hub.broadcast("status", self.status())
 
-    async def raise_alert(self, kind: str, station: str, text: str) -> dict[str, Any]:
+    async def raise_alert(self, kind: str, station: str, text: str, detail: str = "") -> dict[str, Any]:
         """Put an alert on the bell (and tell the plugins).  ``station`` is what a click on
-        the alert opens."""
+        the alert opens.  ``detail`` is a longer version for plugins that pass alerts on: it
+        rides along in the event and is not kept."""
         async with self.sm() as s:
             alert = Alert(ts=utcnow(), kind=kind[:12], station=station[:16], text=text[:255], read=False)
             s.add(alert)
             await s.commit()
             data = dump(schemas.AlertOut, alert)
+        if detail:
+            data["detail"] = detail
         await self.hub.broadcast("alert", data)
         return data
 

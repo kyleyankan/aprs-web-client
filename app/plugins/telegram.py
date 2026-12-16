@@ -8,9 +8,11 @@ Settings (environment variables):
     TELEGRAM_REPLIES        "false" to only post, never transmit (default: true)
     TELEGRAM_ALLOWED_USERS  Telegram user ids allowed to transmit, separated by commas
                             (default: anyone who can write in the chat)
-    TELEGRAM_ALERTS         which of the app's alerts to post too, by kind, separated by commas:
-                            comeback, emergency, watch, range, quiet, unheard; "all"; or "none"
-                            (default: comeback)
+    TELEGRAM_ALERTS         which of the app's alerts to post too, separated by commas: "plugins"
+                            (every alert a plugin raises: comeback, digest, coverage,
+                            digiwatch, your own), a kind by name (those, or the app's own:
+                            emergency, watch, range, quiet, unheard), "all", or "none"
+                            (default: plugins)
     TELEGRAM_API_URL        another Bot API server (default: https://api.telegram.org)
 
 With a token but no chat id, the plugin only watches for chats that write to the bot and shows
@@ -50,6 +52,7 @@ MAX_PARTS = 3  # the most APRS messages one Telegram message may turn into
 SEND_TRIES = 3
 TRACK = 200  # sent messages we still report an acknowledgement for
 
+APP_ALERTS = {"emergency", "watch", "range", "quiet", "unheard"}  # raised by the app, not a plugin
 REMEMBER = 500  # posts in the chat we remember the station of, for replies
 ASK_S = 300  # how long a question we asked waits for its answer
 SUGGEST = 6  # callsigns offered as buttons under a question
@@ -125,6 +128,10 @@ class TelegramPlugin(Plugin):
     name = "telegram"
     title = "Telegram bridge"
     description = "Posts messages sent to you in a Telegram chat; reply there to answer over APRS."
+    internet = (
+        "Talks to Telegram's servers. While the station has no internet nothing is posted to the "
+        "chat and nothing written there is received; messages still arrive in the app as usual."
+    )
 
     # Tests swap this for a transport that talks to an in-process fake instead of the internet.
     transport: ClassVar[httpx.AsyncBaseTransport | None] = None
@@ -136,7 +143,7 @@ class TelegramPlugin(Plugin):
         self.chat = self.ctx.setting("chat_id")
         self.replies = self.ctx.flag("replies", True)
         self.alert_kinds = {
-            k for k in re.split(r"[,\s]+", self.ctx.setting("alerts", "comeback").lower()) if k
+            k for k in re.split(r"[,\s]+", self.ctx.setting("alerts", "plugins").lower()) if k
         }
         self.alert_kinds.discard("none")
         try:
@@ -264,11 +271,14 @@ class TelegramPlugin(Plugin):
 
     async def on_alert(self, a: dict[str, Any]) -> None:
         """An alert from the bell (a watched callsign back on the air, an emergency)."""
-        if not self.chat or not ({a.get("kind"), "all"} & self.alert_kinds):
+        kind = str(a.get("kind") or "")
+        wanted = {kind, "all"} & self.alert_kinds or (
+            "plugins" in self.alert_kinds and kind not in APP_ALERTS
+        )
+        if not self.chat or not wanted or not self.first_time("alert", a["id"]):
             return
-        if not self.first_time("alert", a["id"]):
-            return
-        posted = await self._post(self.chat, f"🔔 {a['text']}")
+        # A plugin may send a longer version along for us (the daily digest does).
+        posted = await self._post(self.chat, str(a.get("detail") or f"🔔 {a['text']}"))
         if posted is not None:
             self.alerts_posted += 1
             self._remember(posted, str(a.get("station") or ""))

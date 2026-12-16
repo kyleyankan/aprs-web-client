@@ -82,11 +82,11 @@ class PluginContext:
         pattern."""
         await self.station.set_quiet(call, how)
 
-    async def alert(self, station: str, text: str, kind: str = "") -> dict[str, Any]:
+    async def alert(self, station: str, text: str, kind: str = "", detail: str = "") -> dict[str, Any]:
         """Put an alert on the bell in the header.  ``station`` is the callsign a click on it
         opens; ``kind`` is a short label (at most 12 characters), the plugin's name unless
         given.  Other plugins see it as an ``alert`` event."""
-        return await self.station.raise_alert(kind or self.name, station, text)
+        return await self.station.raise_alert(kind or self.name, station, text, detail)
 
     async def add_aprsis_filter(self, terms: str) -> None:
         """Ask the APRS-IS connections for more than their usual area, in APRS-IS filter
@@ -114,6 +114,12 @@ class Plugin:
     name: ClassVar[str] = ""
     title: ClassVar[str] = ""
     description: ClassVar[str] = ""
+    # What the plugin uses the internet for, in a sentence; leave empty when it uses none.  The
+    # Plugins page shows it, so the operator of an off-grid station knows what will not work.
+    internet: ClassVar[str] = ""
+    # False when the plugin still does part of its job without the internet: the page then
+    # says "uses internet" instead of "needs internet".
+    internet_required: ClassVar[bool] = True
 
     def __init__(self, ctx: PluginContext) -> None:
         self.ctx = ctx

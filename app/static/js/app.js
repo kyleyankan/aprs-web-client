@@ -227,6 +227,10 @@ const PLUGIN_STATE = {
   failed: '<span class="pill bad">not running</span>',
   off: '<span class="pill">off</span>',
 };
+const PLUGIN_INTERNET = {
+  required: '<span class="pill warn" title="This plugin does nothing without an internet connection">🌐 needs internet</span>',
+  optional: '<span class="pill" title="This plugin does more with an internet connection, and still works without one">🌐 uses internet</span>',
+};
 async function loadPlugins() {
   let data;
   try { data = await api("/api/plugins"); } catch { return; }
@@ -238,10 +242,12 @@ async function loadPlugins() {
       p.dropped ? `<div class="bad-text">${p.dropped} events dropped: the plugin is not keeping up</div>` : "",
     ].filter(Boolean).join("");
     const how = p.state === "off" ? `<div class="muted">Add <code>${esc(p.name)}</code> to <code>PLUGINS=</code> in <code>.env</code> to switch it on.</div>` : "";
+    const net = PLUGIN_INTERNET[p.internet] || "";
     return `<div class="plugin">
-      <div class="plugin-head"><b>${esc(p.title)}</b> <code>${esc(p.name)}</code> ${PLUGIN_STATE[p.state] || ""}
+      <div class="plugin-head"><b>${esc(p.title)}</b> <code>${esc(p.name)}</code> ${PLUGIN_STATE[p.state] || ""} ${net}
         <span class="small muted">${esc(p.source)}</span></div>
       ${p.description ? `<div class="small">${esc(p.description)}</div>` : ""}
+      ${net && p.internet_note ? `<div class="small muted">🌐 ${esc(p.internet_note)}</div>` : ""}
       <div class="small plugin-facts">${facts}${trouble}${how}</div></div>`;
   }).join("") : '<span class="muted">No plugins found.</span>';
 }
@@ -249,10 +255,7 @@ async function loadPlugins() {
 function showView(name) {
   state.view = name;
   document.querySelectorAll(".tab[data-view]").forEach((t) => t.classList.toggle("active", t.dataset.view === name));
-  // Phone bottom bar: "More" stands in for whichever page from its sheet is open.
-  const inMore = document.querySelector(`#tabs-more .tab[data-view="${name}"]`);
-  $("#more-btn").classList.toggle("active", !!inMore);
-  $("#more-label").textContent = inMore ? inMore.textContent.replace(/[^\p{L}\p{N} ]/gu, "").trim().split("  ")[0] : "More";
+  syncMoreBtn();
   document.querySelector(".tabs").classList.remove("open");
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
   if (name === "map") map.redraw();
@@ -273,6 +276,55 @@ function showView(name) {
   if (name === "offline") { loadLayers(); if (!$("#dl-north").value) useMapView(); }
 }
 document.querySelectorAll(".tab[data-view]").forEach((t) => t.addEventListener("click", () => showView(t.dataset.view)));
+// "More" stands in for whichever page from its menu is open: the sheet of the phone's bottom
+// bar, or on a desktop the tabs that did not fit across the header.
+function syncMoreBtn() {
+  const menu = isPhone() ? "#tabs-more" : "#tabs-spill";
+  const inMore = document.querySelector(`${menu} .tab[data-view="${state.view}"]`);
+  $("#more-btn").classList.toggle("active", !!inMore);
+  const label = inMore ? inMore.textContent.replace(/[^\p{L}\p{N} ]/gu, "").trim().split("  ")[0] : "More";
+  if ($("#more-label").textContent === label) return;
+  $("#more-label").textContent = label;
+  queueFitTabs(); // a longer name on the button leaves less room for the tabs
+}
+
+// Desktop header: keep as many tabs in the row as fit, and move the rest, from the right,
+// into the "More" menu.  Nothing is ever cut off or left to scroll out of sight.
+const TAB_ORDER = [...document.querySelectorAll(".tabs .tab[data-view]")].map((tab) => ({ tab, extra: !!tab.closest("#tabs-more") }));
+function fitTabs() {
+  const tabs = document.querySelector(".tabs"), more = $("#tabs-more"), spill = $("#tabs-spill"), btn = $("#more-btn");
+  for (const { tab, extra } of TAB_ORDER) { if (extra) more.appendChild(tab); else tabs.insertBefore(tab, more); } // as written in the page
+  tabs.classList.remove("spilled", "tight");
+  if (!isPhone()) {
+    const inRow = TAB_ORDER.map((t) => t.tab);
+    const edge = () => tabs.getBoundingClientRect().right + 0.5;
+    const last = () => (tabs.classList.contains("spilled") ? btn : inRow.at(-1)).getBoundingClientRect().right;
+    while (inRow.length && last() > edge()) {
+      tabs.classList.add("spilled");
+      spill.prepend(inRow.pop());
+    }
+    tabs.classList.toggle("tight", !inRow.length);
+    spill.style.left = `${btn.offsetLeft}px`;
+  }
+  if (!tabs.classList.contains("spilled")) tabs.classList.remove("open");
+  syncMoreBtn();
+}
+let fitQueued = false;
+function queueFitTabs() {
+  if (fitQueued) return;
+  fitQueued = true;
+  setTimeout(() => { fitQueued = false; fitTabs(); }, 30); // a timer, not a frame: it also runs in a background tab
+}
+// The room for tabs changes with the window, and with what sits beside them in the header
+// (the connection status text, the Sources button); a tab's own width changes with its badge.
+new ResizeObserver(queueFitTabs).observe(document.querySelector(".tabs"));
+for (const badge of document.querySelectorAll(".tabs .badge")) {
+  new MutationObserver(queueFitTabs).observe(badge, { attributes: true, attributeFilter: ["hidden"], childList: true, characterData: true, subtree: true });
+}
+window.addEventListener("resize", queueFitTabs);
+document.fonts?.ready.then(queueFitTabs);
+fitTabs(); // now, not at the next frame: a page opened in a background tab draws no frames
+
 $("#more-btn").addEventListener("click", (e) => { e.stopPropagation(); document.querySelector(".tabs").classList.toggle("open"); });
 document.addEventListener("click", (e) => { if (!e.target.closest(".tabs")) document.querySelector(".tabs").classList.remove("open"); });
 
@@ -379,8 +431,7 @@ map.fmtDist = fmtDist;
 
 function stationFilter() {
   const q = $("#station-search").value.trim().toUpperCase();
-  const hours = $("#age-filter").value;
-  const cutoff = hours ? Date.now() - Number(hours) * 3600e3 : 0;
+  const span = ageHours() * 3600e3; // Infinity for "All"
   const showSt = $("#show-stations").checked, showObj = $("#show-objects").checked, showDead = $("#show-dead").checked;
   const showWx = $("#show-wx").checked, showDigis = $("#show-digis").checked, showHidden = $("#show-hidden").checked;
   const hide = hideMatcher();
@@ -389,7 +440,8 @@ function stationFilter() {
     if (!showWx && (st.weather || st.symbol_code === "_")) return false;
     if (!showDigis && st.kind === "station" && (st.symbol_code === "#" || st.symbol_code === "&")) return false;
     if (q && !st.name.toUpperCase().includes(q) && !st.comment.toUpperCase().includes(q)) return false;
-    if (cutoff && new Date(st.last_heard).getTime() < cutoff && !st.local) return false;
+    // Checked against the clock each time, so things age off a map that is left open.
+    if (!st.local && new Date(st.last_heard).getTime() < Date.now() - span) return false;
     if (st.kind === "station" ? !showSt : !showObj) return false;
     if (!st.local && !viaMatch(st.heard_on || "")) return false;
     if (!st.alive && !showDead) return false;
@@ -425,10 +477,15 @@ function applyFilter() {
 ["#station-search", "#age-filter", "#show-stations", "#show-objects", "#show-dead", "#show-wx", "#show-digis", "#show-hidden"].forEach((s) =>
   $(s).addEventListener("input", applyFilter));
 
-// Only the stations the age filter can show are loaded (a busy server knows thousands).
-// Widening the filter fetches the older ones.
+// "Last heard", in the map's Layers: how long ago a station or object may have been heard and
+// still be shown. Only what it can show is loaded (a busy server knows thousands); widening it
+// fetches the older ones.
 let stationsLoadedHours = 0;
-const ageHours = () => Number($("#age-filter").value) || Infinity;
+function ageHours() { return Number($("#age-filter").value) || Infinity; }
+{
+  const saved = localStorage.getItem("lastHeard");
+  if (saved !== null && [...$("#age-filter").options].some((o) => o.value === saved)) $("#age-filter").value = saved;
+}
 async function fetchStations() {
   const hours = ageHours();
   const list = await api(`/api/stations${Number.isFinite(hours) ? `?hours=${hours}` : ""}`);
@@ -436,6 +493,7 @@ async function fetchStations() {
   return list;
 }
 $("#age-filter").addEventListener("change", async () => {
+  localStorage.setItem("lastHeard", $("#age-filter").value);
   if (ageHours() <= stationsLoadedHours) return;
   try {
     for (const st of await fetchStations()) if (!state.stations.has(st.name)) state.stations.set(st.name, st);
@@ -454,6 +512,8 @@ function renderStationList() {
   const f = stationFilter();
   const list = [...state.stations.values()].filter(f).sort((a, b) => new Date(b.last_heard) - new Date(a.last_heard));
   $("#station-count").textContent = list.length;
+  const age = $("#age-filter");
+  $("#station-window").textContent = age.value ? `, last ${age.selectedOptions[0].textContent}` : "";
   renderDisplayBar();
   $("#side-handle-text").textContent = state.selected && state.stations.has(state.selected)
     ? `${state.selected} · ${list.length} heard` : `${list.length} heard · tap for list`;
@@ -2471,8 +2531,8 @@ function beep(urgent = false) {
     });
   } catch { /* audio not available */ }
 }
-const ALERT_ICON = { emergency: "🚨", watch: "👀", range: "📍", quiet: "🔇", unheard: "📡", comeback: "🎈" };
-const HEALTH_ALERTS = ["quiet", "unheard"]; // about a connection, not a station: they open Stats
+const ALERT_ICON = { emergency: "🚨", watch: "👀", range: "📍", quiet: "🔇", unheard: "📡", comeback: "🎈", digest: "📊", coverage: "📉", digiwatch: "🗼" };
+const HEALTH_ALERTS = ["quiet", "unheard", "coverage"]; // about a connection, not a station: they open Stats
 // The server writes a range alert in km: show it in the display unit.
 const alertText = (a) => (a.kind === "range" && !metric()
   ? a.text.replace(/(\d+(?:\.\d+)?) km\b/g, (_, km) => fmtDist(Number(km))) : a.text);
@@ -2969,7 +3029,11 @@ async function init() {
   setInterval(() => {
     localStorage.setItem("mapView", JSON.stringify({ lat: map.center[1], lon: map.center[0], zoom: map.zoom }));
   }, 5000);
-  setInterval(() => { scheduleStationList(); if (state.view === "bulletins") renderBulletins(); renderObjects(); }, 30000);
+  setInterval(() => {
+    scheduleStationList(); map.redraw(); // also drops what "Last heard" has aged off
+    if (state.view === "bulletins") renderBulletins();
+    renderObjects();
+  }, 30000);
   highlightSymbol();
   connectWs();
 }

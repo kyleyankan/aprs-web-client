@@ -1,8 +1,15 @@
 # Plugins
 
-A plugin is an add-on that reacts to what the station hears and can send messages. Two ship with
-the app, the [Telegram bridge](#telegram-bridge) and [Comeback alerts](#comeback-alerts), and you
-can [write your own](#writing-a-plugin).
+A plugin is an add-on that reacts to what the station hears and can send messages. Five ship with
+the app, and you can [write your own](#writing-a-plugin):
+
+| Plugin | `PLUGINS=` | What it does |
+|---|---|---|
+| [Telegram bridge](#telegram-bridge) | `telegram` | Posts your messages and alerts in a Telegram chat; replies go back over APRS. |
+| [Comeback alerts](#comeback-alerts) | `comeback` | A callsign you follow is heard again after a long silence. |
+| [Digipeater watch](#digipeater-watch) | `digiwatch` | A digipeater your radios rely on has gone silent. |
+| [Noise and coverage watch](#noise-and-coverage-watch) | `coverage` | A radio hears clearly less than is usual for the time of day. |
+| [Daily digest](#daily-digest) | `digest` | A summary of the last 24 hours, once a day. |
 
 Plugins are off until you switch them on.
 
@@ -25,6 +32,11 @@ Plugins are off until you switch them on.
 The **Plugins** page lists every plugin the app found, whether it is running, what it reports
 about itself, and the reason when one could not start.
 
+A plugin that reaches out to the internet is marked 🌐 there, with a line on what it uses it for:
+"needs internet" when it does nothing without a connection (the Telegram bridge), "uses internet"
+when it only does more with one (Comeback alerts). A plugin with no mark works on a station that
+has no internet at all.
+
 A plugin that fails does not take the station down: the failure is logged, counted on that page,
 and the rest of the app carries on.
 
@@ -32,6 +44,10 @@ and the rest of the app carries on.
 
 Messages sent to your callsign are posted in a Telegram chat, group or channel. Reply to one there
 and the reply goes back to that station as an APRS message.
+
+**Needs internet:** the app talks to Telegram's servers. While the station is offline nothing is
+posted and nothing written in the chat is received; messages still arrive in the app as usual, and
+the bridge picks up again by itself when the connection is back.
 
 ```
 ✉️ W1AW-7 → N0CALL
@@ -72,7 +88,7 @@ The page then shows the bot's name, the chat, and counts of what has gone each w
 | `TELEGRAM_CHAT_ID` | none | Where to post: the chat's id, or `@channelname` for a public channel. Without it nothing is posted or transmitted; the plugin only lists the chats that write to the bot. |
 | `TELEGRAM_REPLIES` | `true` | `false` makes the bridge one-way: it posts, and never transmits. |
 | `TELEGRAM_ALLOWED_USERS` | anyone in the chat | Telegram user ids allowed to transmit, separated by commas. |
-| `TELEGRAM_ALERTS` | `comeback` | Which of the bell's alerts are posted too, by kind, separated by commas: `comeback`, `emergency`, `watch`, `range`, `quiet`, `unheard`. `all` posts every one, `none` posts none. |
+| `TELEGRAM_ALERTS` | `plugins` | Which of the bell's alerts are posted too, separated by commas. `plugins` posts every alert a plugin raises (`comeback`, `digiwatch`, `coverage`, `digest`, your own). You can name kinds instead: those, or the app's own `emergency`, `watch`, `range`, `quiet`, `unheard`. `all` posts every one, `none` posts none. |
 | `TELEGRAM_API_URL` | `https://api.telegram.org` | Another Bot API server, if you run your own. |
 
 ### Using it
@@ -146,6 +162,9 @@ Anything from a chat other than `TELEGRAM_CHAT_ID` is ignored.
 Tells you when a callsign you follow is heard again after a long silence. It is made for balloons,
 which drop out of range for days and turn up anywhere in the world.
 
+**Uses internet:** hearing a callsign from anywhere takes an APRS-IS connection. Without one the
+plugin still works, for what your own radios hear.
+
 ```
 PLUGINS=comeback
 ```
@@ -186,6 +205,119 @@ The watch list has its own alert, "heard (on your watch list)", at most every ha
 station is being heard. That one stays on the bell; only the comeback is posted to Telegram unless
 you add `watch` to `TELEGRAM_ALERTS`.
 
+## Digipeater watch
+
+Tells you when a digipeater your radios rely on has gone silent, and when it is back. It is the
+opposite of a comeback alert. A digipeater that drops out explains a thin map before you start
+suspecting your own antenna; one that everybody else still hears points at your station.
+
+```
+PLUGINS=digiwatch
+```
+
+**Which digipeaters:** the ones that repeat the most of what your radios hear, picked from the
+heard log every hour (up to 5, each with at least 20 packets repeated to you this month and
+last), plus any in `DIGIWATCH_CALLS`. On a new install the heard log needs a few days before
+there is anything to pick.
+
+**What counts as heard:** one of your radios received a transmission from the digipeater itself,
+either its own beacon or somebody's packet it repeated and put its callsign on. Copies that came
+through APRS-IS do not count.
+
+**What it does:**
+
+- After 6 hours without hearing one, an alert goes on the bell: "W3DIGI-1 has not been heard by
+  your radios for 6 h (last on Dec 16 at 08:12 UTC)". When it is heard again: "W3DIGI-1 is back:
+  your radios hear it again after 9 h".
+- It says nothing while your radios hear nothing at all. That is a radio problem, and the app
+  has its own warning for it.
+- One that was already silent when the app started is shown on the **Plugins** page and not
+  announced a second time.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIGIWATCH_CALLS` | none | Callsigns to watch, separated by commas. |
+| `DIGIWATCH_AUTO` | `true` | `false` watches only `DIGIWATCH_CALLS`. |
+| `DIGIWATCH_TOP` | `5` | How many digipeaters are picked from the heard log. |
+| `DIGIWATCH_AFTER_HOURS` | `6` | How long one must be silent before the alert. |
+
+## Noise and coverage watch
+
+Tells you when a radio hears clearly less than is usual for the time of day. Local noise, a
+failing antenna or a wet feedline rarely silence a receiver: they shrink what it hears. This
+plugin notices the shrinking.
+
+```
+PLUGINS=coverage
+```
+
+**How it judges:** every 15 minutes it counts, for each radio, the packets and stations heard in
+the last 3 hours and how many of those stations were heard directly (not through a digipeater).
+It compares them with the same 3 hours on each earlier day in the packet log, and takes the
+middle value as "usual". It always compares like with like: afternoons with afternoons, nights
+with nights.
+
+**What it does:**
+
+- Fewer than half the usual packets: "VHF is hearing less than usual: 41 packets from 9 stations
+  in the last 3 h, where about 130 from 22 is usual at this time of day."
+- The usual number of packets, but fewer than half the usual stations heard directly: "VHF is
+  hearing fewer stations directly than usual". Digipeaters are still getting through and weaker
+  direct signals are not, which is what a raised noise floor looks like.
+- One alert when it drops and one when it is back to usual. Nothing in between.
+- The **Plugins** page shows the current numbers for every radio, what is usual, and the farthest
+  station heard directly in the window.
+
+**When it stays quiet:** until there are 3 earlier days to compare with; for 3 hours after a
+radio connects; at times of day when fewer than 20 packets are usual; and while the app's own
+"gone quiet" warning is up for that radio (that one fires at a tenth of the usual level; this
+plugin fires at half).
+
+A busy event nearby raises "usual" for a few days and a quiet holiday can look like a fault.
+Raise or lower `COVERAGE_BELOW_PERCENT` if it cries wolf or sleeps through trouble.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COVERAGE_WINDOW_HOURS` | `3` | How many hours are judged at a time (0.5 to 12). |
+| `COVERAGE_BELOW_PERCENT` | `50` | Alert below this share of the usual level. |
+| `COVERAGE_MIN_USUAL` | `20` | Packets that must be usual in the window before it is judged. |
+| `COVERAGE_CONNECTIONS` | all radios | Radios to watch, by name or id, separated by commas. |
+| `COVERAGE_UNITS` | miles | `km` for distances in km. |
+
+## Daily digest
+
+Once a day, a summary of the last 24 hours. A one-line version goes on the bell. With the
+Telegram bridge on, the whole of it is posted in your chat:
+
+```
+📊 N0CALL-1 daily digest · Wed Dec 16
+Heard 4,812 packets from 163 stations (+6% on the day before)
+VHF 2,950 (61 stations) · LoRa 212 (9 stations) · APRS-IS 1,650 (118 stations)
+New stations: 7 (W1AW-9, N0CALL-7, KD2ABC-11, W3XYZ, K2DEF-5 and 2 more)
+Farthest heard directly: W3XYZ, 74 mi on VHF
+Messages: 3 received, 1 sent
+Transmitted 312 packets
+Alerts: 2 comeback, 1 coverage
+No trouble showing now.
+```
+
+```
+PLUGINS=digest,telegram
+```
+
+- "Farthest heard directly" needs your station's position (the beacon position in **Settings**)
+  and counts only stations a radio heard without a digipeater.
+- "Trouble now" lists connections that are down and the app's own warnings (a radio gone quiet,
+  nobody repeating you).
+- If the app was restarting when the digest was due, it is sent when the app is back, up to 3
+  hours late. It is never sent twice for one morning.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIGEST_AT` | `08:00` | When to send it, as `HH:MM`. |
+| `DIGEST_TZ` | the `TZ` variable, else UTC | The time zone `DIGEST_AT` is in, such as `America/New_York`. |
+| `DIGEST_UNITS` | miles | `km` for distances in km. |
+
 ## Writing a plugin
 
 A plugin is a Python class in a file of its own. Put the file in the `plugins/` folder next to
@@ -207,6 +339,7 @@ class Ping(Plugin):
     name = "ping"                       # goes in PLUGINS=, and prefixes the settings
     title = "Ping"
     description = "Answers 'ping', and logs bulletins."
+    internet = ""                       # what it needs the internet for; nothing here
 
     async def start(self):
         self.answer = self.ctx.setting("answer", "pong")   # the variable PING_ANSWER
@@ -230,6 +363,13 @@ class Ping(Plugin):
 ```
 
 ### What a plugin can define
+
+| Attribute | What it is |
+|---|---|
+| `name` | The plugin's id: what goes in `PLUGINS=`, and the prefix of its settings. Lower-case letters, digits and `_`. |
+| `title`, `description` | What the Plugins page calls it, and a line about what it does. |
+| `internet` | A sentence on what the plugin uses the internet for. Leave it empty for a plugin that uses none. The Plugins page marks the plugin "needs internet" and shows the sentence, so someone running the station off the grid knows what will not work. |
+| `internet_required` | Set it to `False` when the plugin still does part of its job offline; the page then says "uses internet". |
 
 Every method is optional.
 
@@ -271,7 +411,7 @@ Times are text in ISO 8601 form, in UTC. `via` holds the ids of the connections 
 | `self.ctx.setting("key", "default")` | The plugin's setting: the variable `<NAME>_<KEY>` from `.env`. |
 | `self.ctx.flag("key", False)` | The same, read as on or off (`true`, `yes`, `on`, `1`). |
 | `await self.ctx.send_message(to, text)` | Sends an APRS message as the Messages page does: queued, retried, split when long. Returns the queued messages. Raises `TxDisabled` while transmit is off and `AprsError` for text that can't be sent. |
-| `await self.ctx.alert(station, text)` | Puts an alert on the bell. `station` is the callsign a click on it opens. Its kind is the plugin's name; other plugins see it as an `alert` event, which is how the Telegram bridge posts it. |
+| `await self.ctx.alert(station, text, detail="")` | Puts an alert on the bell. `station` is the callsign a click on it opens. Its kind is the plugin's name; other plugins see it as an `alert` event, which is how the Telegram bridge posts it. `text` is cut at 255 characters; `detail` is a longer version that rides along in the event (the Telegram bridge posts it instead of `text`) and is not kept. |
 | `await self.ctx.add_aprsis_filter(terms)` | Asks the APRS-IS connections for more than their usual area, in [APRS-IS filter](https://www.aprs-is.net/javAPRSFilter.aspx) terms such as `b/W1AW-11`. It replaces what the plugin asked for before, and the connections log in again when it changes. |
 | `await self.ctx.find_stations("W1AW*")` | The stations and objects the app knows whose name or sender matches, in the shape of the `station` event. |
 | `await self.ctx.set_quiet(call, how)` | Mutes a callsign (`"mute"`), blocks it (`"block"`) or takes it off both lists (`"none"`), as the buttons on a conversation do. |

@@ -262,7 +262,7 @@ async def test_alerts_are_posted_too(start: Start) -> None:
             "🔔 W1AW-11 heard for the first time, or the first in a long while, "
             "now at 40.123, -75.432 (heard on TNC)"
         )
-        assert (await b.plugin())["status"]["Alerts posted too"] == "comeback (1 so far)"
+        assert (await b.plugin())["status"]["Alerts posted too"] == "plugins (1 so far)"
         b.fake.say(CHAT, "nice", reply_to=post["message_id"])  # a reply to an alert sends nothing
         await b.nothing_transmitted()
         assert len(b.fake.sent) == 1
