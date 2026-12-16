@@ -33,11 +33,13 @@ All application commands should be executed inside the running container unless 
   - `core/` — Configuration, security, and database session setup
   - `models/` — ORM database models
   - `services/` — Business logic isolated from HTTP layer
+  - `plugins/` — Plugin framework and the built-in plugins (see `docs/plugins.md`)
 - `tests/` — Pytest suite (mirrors `app/` structure)
 - `Dockerfile` — Multi-stage build for dev and production
 - `docker-compose.yml` — Service definitions (`web`, `db`)
 - `docker-compose.basemap.yml` — Optional renderer for the "Simple" street map (see `docs/offline-maps.md`)
-- `scripts/` — Simulated TNC and APRS-IS server for testing without a radio, and `build_basemap.sh` for the Simple map's data
+- `plugins/` — The operator's own plugins, loaded at startup (git-ignored except its README)
+- `scripts/` — Simulated TNC, APRS-IS server and Telegram for testing without a radio, and `build_basemap.sh` for the Simple map's data
 - `deploy/` — Server install and update scripts, and the Grafana dashboard for `/metrics`
 - `docs/` — User documentation
 

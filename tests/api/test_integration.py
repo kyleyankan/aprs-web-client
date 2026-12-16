@@ -99,6 +99,8 @@ async def env(tmp_path: Path) -> AsyncIterator[tuple[httpx.AsyncClient, TncStub,
         message_max_tries=2,
         tiles_dir=str(tmp_path / "tiles"),
         tile_autocache=False,
+        plugins="",
+        plugins_dir=str(tmp_path / "no-plugins"),
     )
     app: FastAPI = create_app(settings)
     async with app.router.lifespan_context(app):

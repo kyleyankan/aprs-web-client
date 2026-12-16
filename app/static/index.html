@@ -516,6 +516,13 @@
               <p class="hint">Hidden stations are still received and stored. Tick “Hidden” on the map to see them.</p>
             </div>
           </div>
+          <div class="card grow" id="plugins-card" style="flex-basis:100%">
+            <h2>Plugins</h2>
+            <div id="plugins-list" class="plugins"><span class="muted">Loading…</span></div>
+            <p class="hint">Add-ons that react to what the station hears. They are switched on with
+              <code>PLUGINS=</code> in <code>.env</code>, and each takes its own settings from there:
+              see <code>docs/plugins.md</code>. A change needs the app restarted.</p>
+          </div>
           <div class="card grow save-card">
             <h2>Save</h2>
             <p class="hint">Changes apply immediately and are kept across restarts (they override <code>.env</code>).

@@ -219,6 +219,33 @@ const pathLabel = (p) => (p == null ? "default path" : p === "" ? "direct" : p);
 // ------------------------------------------------------------------- tabs
 const isPhone = () => window.matchMedia("(max-width: 760px)").matches;
 
+// ---------------------------------------------------------------- plugins
+// Settings → Plugins: what was found, what is running, and what each one says about itself.
+let pluginsTimer = null;
+const PLUGIN_STATE = {
+  running: '<span class="pill ok">running</span>',
+  failed: '<span class="pill bad">not running</span>',
+  off: '<span class="pill">off</span>',
+};
+async function loadPlugins() {
+  let data;
+  try { data = await api("/api/plugins"); } catch { return; }
+  $("#plugins-list").innerHTML = data.plugins.length ? data.plugins.map((p) => {
+    const facts = Object.entries(p.status || {}).map(([k, v]) => `<div><span class="muted">${esc(k)}:</span> ${esc(String(v))}</div>`).join("");
+    const trouble = [
+      p.error && `<div class="bad-text">${esc(p.error)}</div>`,
+      p.last_error && `<div class="bad-text">Last error: ${esc(p.last_error)}${p.errors > 1 ? ` (${p.errors} in all)` : ""}</div>`,
+      p.dropped ? `<div class="bad-text">${p.dropped} events dropped: the plugin is not keeping up</div>` : "",
+    ].filter(Boolean).join("");
+    const how = p.state === "off" ? `<div class="muted">Add <code>${esc(p.name)}</code> to <code>PLUGINS=</code> in <code>.env</code> to switch it on.</div>` : "";
+    return `<div class="plugin">
+      <div class="plugin-head"><b>${esc(p.title)}</b> <code>${esc(p.name)}</code> ${PLUGIN_STATE[p.state] || ""}
+        <span class="small muted">${esc(p.source)}</span></div>
+      ${p.description ? `<div class="small">${esc(p.description)}</div>` : ""}
+      <div class="small plugin-facts">${facts}${trouble}${how}</div></div>`;
+  }).join("") : '<span class="muted">No plugins found.</span>';
+}
+
 function showView(name) {
   state.view = name;
   document.querySelectorAll(".tab[data-view]").forEach((t) => t.classList.toggle("active", t.dataset.view === name));
@@ -237,6 +264,8 @@ function showView(name) {
   }
   if (name === "packets") renderPackets();
   if (name === "settings" && !cfgDirty()) loadConfig();
+  clearInterval(pluginsTimer);
+  if (name === "settings") { loadPlugins(); pluginsTimer = setInterval(loadPlugins, 15000); }
   clearInterval(statsTimer);
   if (name === "stats") { loadStats(); statsTimer = setInterval(loadStats, 30000); }
   clearInterval(wxTimer);
@@ -2399,7 +2428,7 @@ function beep(urgent = false) {
     });
   } catch { /* audio not available */ }
 }
-const ALERT_ICON = { emergency: "🚨", watch: "👀", range: "📍", quiet: "🔇", unheard: "📡" };
+const ALERT_ICON = { emergency: "🚨", watch: "👀", range: "📍", quiet: "🔇", unheard: "📡", comeback: "🎈" };
 const HEALTH_ALERTS = ["quiet", "unheard"]; // about a connection, not a station: they open Stats
 // The server writes a range alert in km: show it in the display unit.
 const alertText = (a) => (a.kind === "range" && !metric()

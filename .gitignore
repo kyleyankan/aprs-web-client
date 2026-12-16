@@ -6,6 +6,8 @@ __pycache__/
 *.db
 tiles/*
 !tiles/.gitkeep
+plugins/*
+!plugins/README.md
 deploy/migration/
 .DS_Store
 .venv/

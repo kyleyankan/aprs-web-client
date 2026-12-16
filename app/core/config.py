@@ -61,6 +61,12 @@ class Settings(BaseSettings):
     # commas (https://dash.example.org), or * for any. Empty = none.
     api_cors_origins: str = ""
 
+    # Add-ons to switch on, by name, separated by commas (see docs/plugins.md), e.g. "telegram".
+    # Each plugin reads its own settings from variables named <PLUGIN>_<SETTING>.
+    plugins: str = ""
+    # Folder of your own plugins, loaded next to the built-in ones.
+    plugins_dir: str = "plugins"
+
     map_default_lat: float = 39.8
     map_default_lon: float = -98.6
     map_default_zoom: float = 4.0

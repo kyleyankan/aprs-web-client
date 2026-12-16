@@ -15,6 +15,7 @@ from app.api.v1 import router as v1_router
 from app.core.config import Settings, get_settings
 from app.core.db import make_engine, make_sessionmaker
 from app.models import Base
+from app.plugins.manager import PluginManager
 from app.services.hub import EventHub
 from app.services.station import AprsStation
 from app.services.tilecache import BUILTIN_PROVIDERS, TileManager, TileProvider
@@ -67,10 +68,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tiles.on_progress = lambda job: station.hub.broadcast("tile_job", job)
         tiles.on_prefetch = lambda st: station.hub.broadcast("tile_prefetch", st)
         app.state.tiles = tiles
-        await station.start()
+        plugins = PluginManager(station, settings.plugins, settings.plugins_dir)
+        app.state.plugins = plugins
+        station.hub.listeners.append(plugins.publish)
+        # Plugins start between reading the settings and connecting, so one that widens the
+        # APRS-IS filter has done so before the first login.
+        await station.load()
+        await plugins.start()
+        await station.connect()
         try:
             yield
         finally:
+            await plugins.stop()
             await tiles.close()
             await station.stop()
             await engine.dispose()

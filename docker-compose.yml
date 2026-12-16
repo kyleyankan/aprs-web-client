@@ -11,6 +11,7 @@ services:
       TILES_DIR: /tiles
     volumes:
       - ./tiles:/tiles  # writable: downloaded tiles go to ./tiles/cache
+      - ./plugins:/app/plugins:ro  # your own plugins (docs/plugins.md)
     extra_hosts:
       # Lets TNC_HOST=host.docker.internal reach Direwolf on the host (Linux too).
       - "host.docker.internal:host-gateway"

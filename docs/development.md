@@ -60,6 +60,7 @@ python3 scripts/fake_tnc.py --port 8011 --mycall N0TEST-1
 `scripts/fake_tnc.py` produces fixed, mobile and Mic-E stations, objects, an item, bulletins of each
 kind, weather, telemetry, area and multiline objects and a storm, and it acknowledges messages.
 `scripts/fake_aprsis.py` does the same for an APRS-IS connection. Both use only the standard library.
+`scripts/fake_telegram.py` stands in for Telegram when trying the [Telegram bridge](plugins.md#telegram-bridge).
 
 ## Database changes
 

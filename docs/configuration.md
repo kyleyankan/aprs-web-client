@@ -148,6 +148,15 @@ Copy `.env.example` to `.env`. Never commit `.env`; it holds your database passw
 | `API_KEY` | empty | If set, every `/api/v1` request must carry it, and so must Prometheus when it reads [`/metrics`](metrics.md). See [API](api.md#who-can-read-it). |
 | `API_CORS_ORIGINS` | empty | Other sites whose pages may read `/api/v1` from a browser: origins separated by commas, or `*`. |
 
+### Plugins
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `PLUGINS` | empty | Add-ons to switch on, by name, separated by commas, such as `telegram`. See [Plugins](plugins.md). |
+| `PLUGINS_DIR` | `plugins` | The folder your own plugins are loaded from. |
+| `TELEGRAM_...` | | The Telegram bridge's settings: see [Plugins](plugins.md#settings). |
+| `COMEBACK_...` | | The comeback alerts' settings: see [Plugins](plugins.md#comeback-alerts). |
+
 ### Containers
 
 | Setting | Default | Meaning |

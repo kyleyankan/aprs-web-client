@@ -109,6 +109,9 @@ class AprsStation:
         # One client + reader task per enabled TNC connection, keyed by its id.
         self.tncs: dict[str, KissTncClient | AprsIsClient] = {}
         self._tnc_sigs: dict[str, tuple[Any, ...]] = {}
+        # Extra APRS-IS filter terms asked for by plugins, by who asked (see set_is_filter_extra).
+        self.is_filter_extra: dict[str, str] = {}
+        self._connecting = False  # set once connect() has run: filter changes then reconnect
         self._next_status: datetime | None = None
         self._query_replies: dict[tuple[str, str], float] = {}  # rate limiting
         self._bg: set[asyncio.Task[None]] = set()
@@ -141,15 +144,24 @@ class AprsStation:
 
     # ------------------------------------------------------------------ life
     async def start(self) -> None:
+        await self.load()
+        await self.connect()
+
+    async def load(self) -> None:
+        """Read the saved settings.  Nothing is connected or sent yet."""
         async with self.sm() as s:
             row = await s.get(AppSetting, TX_PAUSED_KEY)
             self.tx_paused = row is not None and row.value == "1"
             res = await s.execute(select(AppSetting).where(AppSetting.key.startswith(KEY_PREFIX)))
             self.cfg = self.cfg.merged({r.key: r.value for r in res.scalars()})
+
+    async def connect(self) -> None:
+        """Open the connections and start the timed work (beacons, retries, housekeeping)."""
         if self.cfg.beacon_enabled:
             self._next_beacon = utcnow()
         if self.cfg.status_enabled and self.cfg.status_text:
             self._next_status = utcnow() + timedelta(seconds=20)
+        self._connecting = True
         await self._sync_tncs()
         self._sched_task = asyncio.create_task(self._scheduler(), name="scheduler")
 
@@ -165,13 +177,42 @@ class AprsStation:
         """APRS-IS server filter. A plain number is a radius in km around our
         beacon location, empty means 50 km, anything else is sent as written."""
         f = t.filter.strip()
+        # Terms plugins asked for are added to whatever is in force: on APRS-IS a packet
+        # passes when any one term matches, so adding terms only ever lets more through.
+        extra = " ".join(v for _, v in sorted(self.is_filter_extra.items()) if v)
         if f and not f.isdigit():
-            return f
+            return f"{f} {extra}".strip()
         # b/CALL: also our own packets as iGates pass them on ("who hears me").
         mine = f"b/{self.mycall}" if self.tx_configured else ""
         if self.cfg.beacon_lat is not None and self.cfg.beacon_lon is not None:
-            return f"r/{self.cfg.beacon_lat:.3f}/{self.cfg.beacon_lon:.3f}/{f or 50} {mine}".strip()
-        return mine
+            mine = f"r/{self.cfg.beacon_lat:.3f}/{self.cfg.beacon_lon:.3f}/{f or 50} {mine}".strip()
+        return f"{mine} {extra}".strip()
+
+    async def set_is_filter_extra(self, owner: str, terms: str) -> None:
+        """Add APRS-IS filter terms on ``owner``'s behalf (empty takes them away).  The
+        APRS-IS connections log in again when that changes what they ask for."""
+        terms = " ".join(terms.split())
+        if self.is_filter_extra.get(owner, "") == terms:
+            return
+        if terms:
+            self.is_filter_extra[owner] = terms
+        else:
+            self.is_filter_extra.pop(owner, None)
+        if self._connecting:
+            async with self._config_lock:
+                await self._sync_tncs()
+            await self.hub.broadcast("status", self.status())
+
+    async def raise_alert(self, kind: str, station: str, text: str) -> dict[str, Any]:
+        """Put an alert on the bell (and tell the plugins).  ``station`` is what a click on
+        the alert opens."""
+        async with self.sm() as s:
+            alert = Alert(ts=utcnow(), kind=kind[:12], station=station[:16], text=text[:255], read=False)
+            s.add(alert)
+            await s.commit()
+            data = dump(schemas.AlertOut, alert)
+        await self.hub.broadcast("alert", data)
+        return data
 
     def _tnc_signature(self, t: TncConfig) -> tuple[Any, ...]:
         """What a running client was built from; a change means reconnect."""

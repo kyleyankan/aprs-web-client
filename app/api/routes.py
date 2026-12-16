@@ -18,7 +18,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import schemas
-from app.api.deps import get_session, get_station, get_tiles
+from app.api.deps import get_plugins, get_session, get_station, get_tiles
 from app.core.db import utcnow
 from app.models import (
     Alert,
@@ -32,6 +32,7 @@ from app.models import (
     TrackPoint,
     WeatherReport,
 )
+from app.plugins.manager import PluginManager
 from app.services import aprs, heard, links, stats
 from app.services.aprs import AprsError
 from app.services.packet_info import analyze, haversine_km, path_hops, used_digis
@@ -49,6 +50,7 @@ ws_router = APIRouter()
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 StationDep = Annotated[AprsStation, Depends(get_station)]
 TilesDep = Annotated[TileManager, Depends(get_tiles)]
+PluginsDep = Annotated[PluginManager, Depends(get_plugins)]
 
 
 def _tx_error(exc: Exception) -> HTTPException:
@@ -709,6 +711,13 @@ async def mark_read(body: schemas.MarkReadIn, station: StationDep) -> Response:
 async def unread_count(s: SessionDep) -> dict[str, int]:
     q = select(func.count()).select_from(Message).where(Message.direction == "in", Message.read.is_(False))
     return {"unread": int((await s.execute(q)).scalar_one())}
+
+
+# ------------------------------------------------------------------ plugins
+@router.get("/plugins")
+async def list_plugins(plugins: PluginsDep) -> dict[str, Any]:
+    """The plugins found, which are running, and what each one reports about itself."""
+    return plugins.state()
 
 
 # ---------------------------------------------------------------- bulletins
