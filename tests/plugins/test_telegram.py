@@ -143,8 +143,10 @@ async def test_msg_command_and_no_ack(start: Start) -> None:
             and sent[1]["reply_to"] == asked
         )
 
-        b.fake.say(CHAT, "/msg nobody")
-        assert (await b.until_posted(3))[2]["text"] == "Use: /msg CALLSIGN text"
+        b.fake.say(CHAT, "/msg not-a-callsign-at-all hello")
+        assert (await b.until_posted(3))[2][
+            "text"
+        ] == "NOT-A-CALLSIGN-AT-ALL is not a callsign. /msg starts again."
         b.fake.say(CHAT, "/help")
         assert "Reply to anything here about a station" in (await b.until_posted(4))[3]["text"]
 
@@ -350,7 +352,7 @@ async def test_commands(start: Start) -> None:
 
         await eventually(menu)
         assert [c["command"] for c in b.fake.commands] == [
-            "msg", "to", "who", "status", "mute", "block", "unmute", "help"
+            "msg", "to", "who", "status", "mute", "block", "unmute", "cancel", "help"
         ]  # fmt: skip
 
         async def reply_to(text: str, **how: Any) -> str:
@@ -384,7 +386,8 @@ async def test_commands(start: Start) -> None:
         assert (cfg["mute_calls"], cfg["block_calls"]) == ("", "K9BAD*")
         assert "wildcard rule" in await reply_to("/unblock k9bad-7")
         assert await reply_to("/unmute K9BAD*") == "K9BAD* is no longer muted or blocked."
-        assert await reply_to("/mute") == "Use: /mute CALLSIGN, or reply /mute to its message"
+        assert await reply_to("/unmute") == "Nobody is muted or blocked."
+        assert await reply_to("/mute k9bad!") == "K9BAD! is not a callsign. /mute starts again."
         assert await reply_to("/block n0test-5") == "That is this station."
         assert all("ping" not in m["text"] or m["message_id"] == post for m in b.fake.sent)
         await b.nothing_transmitted()
@@ -403,7 +406,8 @@ async def test_to_sends_plain_messages_in_a_private_chat(start: Start) -> None:
         await b.nothing_transmitted()
 
         private = {"chat_type": "private"}
-        assert (await reply_to("/to", **private)).startswith("Use: /to CALLSIGN")
+        assert await reply_to("/to", **private) == "Which station should what you type here go to?"
+        assert await reply_to("/cancel", **private) == "Stopped."
         said = await reply_to("/to w1aw-7", **private)
         assert said == "What you type here now goes to W1AW-7 over APRS. /to off stops that."
         assert (await b.plugin())["status"]["Plain messages go to"] == "W1AW-7"
@@ -411,7 +415,92 @@ async def test_to_sends_plain_messages_in_a_private_chat(start: Start) -> None:
         tx = await b.stub.next_tx()
         assert (tx.addressee, tx.text) == ("W1AW-7", "On my way")
         await b.stub.send("W1AW-7", aprs.encode_ack("N0TEST-5", tx.msgno or ""))
-        assert (await reply_to("/to", **private)).startswith("What you type here goes to W1AW-7.")
-        assert await reply_to("/to off", **private) == "Plain messages no longer go anywhere."
+        # Asked again while it is on: the question says where things go, and offers "off".
+        asked = await reply_to("/to", **private)
+        assert (
+            asked == "Which station should what you type here go to? It goes to W1AW-7 now; off stops that."
+        )
+        question = next(m for m in b.fake.sent if m["text"] == asked)
+        assert question["reply_markup"]["keyboard"] == [[{"text": "W1AW-7"}, {"text": "off"}]]
+        assert await reply_to("off", **private) == "Plain messages no longer go anywhere."
+        done = next(m for m in b.fake.sent if m["text"] == "Plain messages no longer go anywhere.")
+        assert done["reply_markup"] == {"remove_keyboard": True}  # the buttons are taken away again
         assert "Reply to anything here" in await reply_to("Anyone there?", **private)
+        await b.nothing_transmitted()
+
+
+async def test_a_command_without_its_callsign_or_text_is_answered_with_a_question(start: Start) -> None:
+    """Telegram's "/" menu sends the bare command the moment it is tapped."""
+    async with start() as b:
+
+        async def say(text: str, **how: Any) -> dict[str, Any]:
+            before = len(b.fake.sent)
+            b.fake.say(CHAT, text, **how)
+            return dict((await b.until_posted(before + 1))[before])
+
+        private = {"chat_type": "private"}
+        for call, n in (("W1AW-7", 1), ("W3OK", 2)):
+            await b.stub.send(call, f":N0TEST-5 :Hi{{{n}")
+            assert (await b.stub.next_tx()).type == "ack"
+        await b.until_posted(2)
+
+        # A private chat: the stations last heard from are buttons, and the next message answers.
+        q = await say("/msg", **private)
+        assert q["text"] == "Who is the message for?"
+        assert q["reply_markup"]["keyboard"] == [[{"text": "W3OK"}, {"text": "W1AW-7"}]]
+        assert q["reply_markup"]["input_field_placeholder"] == "Callsign"
+        q = await say("W3OK", **private)  # what tapping the button sends
+        assert q["text"] == "What should I send to W3OK?"
+        assert q["reply_markup"] == {
+            "force_reply": True, "selective": True, "input_field_placeholder": "Message for W3OK"
+        }  # fmt: skip
+        await b.nothing_transmitted()
+        assert (await say("See you at 8", **private))["text"] == "📡 To W3OK: sending…"
+        tx = await b.stub.next_tx()
+        assert (tx.addressee, tx.text) == ("W3OK", "See you at 8")
+        await b.stub.send("W3OK", aprs.encode_ack("N0TEST-5", tx.msgno or ""))
+        await say("and nothing more", **private)  # the question is over: this is just chatter (help)
+        await b.nothing_transmitted()
+
+        # Callsign and text in one answer; a typed callsign that was not on a button.
+        await say("/msg", **private)
+        assert (await say("k9new-5 Welcome", **private))["text"] == "📡 To K9NEW-5: sending…"
+        tx = await b.stub.next_tx()
+        assert (tx.addressee, tx.text) == ("K9NEW-5", "Welcome")
+        await b.stub.send("K9NEW-5", aprs.encode_ack("N0TEST-5", tx.msgno or ""))
+
+        # /who and /mute ask too; another command, or /cancel, drops the question.
+        q = await say("/who", **private)
+        assert q["text"] == "Which station?" and q["reply_markup"]["keyboard"][0][0] == {"text": "K9NEW-5"}
+        assert (await say("w1aw-7", **private))["text"].startswith("W1AW-7 has not been heard")
+        q = await say("/mute", **private)
+        assert q["text"] == "Which callsign should I mute?"
+        assert q["reply_markup"]["keyboard"] == [[{"text": "W3OK"}, {"text": "W1AW-7"}]]  # senders only
+        assert (await say("/status", **private))["text"].startswith("N0TEST-5: transmit on")
+        await say("W1AW-7", **private)  # no longer an answer
+        assert (await b.client.get("/api/config")).json()["mute_calls"] == ""
+        await say("/block", **private)
+        assert (await say("W1AW-7", **private))["text"].startswith("🚫 W1AW-7 is blocked")
+        q = await say("/unmute", **private)
+        assert q["reply_markup"]["keyboard"] == [[{"text": "W1AW-7"}]]
+        assert (await say("/cancel", **private))["text"] == "Stopped."
+        assert (await say("/cancel", **private))["text"] == "There was nothing to stop."
+        assert (await b.client.get("/api/config")).json()["block_calls"] == "W1AW-7"
+
+        # In a group the question opens a reply, and only a reply to it counts as the answer.
+        q = await say("/msg")
+        assert q["text"] == "Who is the message for?" and q["reply_markup"]["force_reply"] is True
+        b.fake.say(CHAT, "W3OK")  # someone's chatter, not a reply to the question
+        await b.nothing_transmitted()
+        q = await say("/msg")
+        q = await say("W3OK", reply_to=q["message_id"])
+        assert q["text"] == "What should I send to W3OK?"
+        b.fake.say(CHAT, "From the group", reply_to=q["message_id"])
+        tx = await b.stub.next_tx()
+        assert (tx.addressee, tx.text) == ("W3OK", "From the group")
+        await b.stub.send("W3OK", aprs.encode_ack("N0TEST-5", tx.msgno or ""))
+        await asyncio.sleep(0.3)
+        # Someone else's reply to a question is not an answer to it.
+        q = await say("/msg")
+        b.fake.say(CHAT, "W3OK hijacked", reply_to=q["message_id"], user_id=8)
         await b.nothing_transmitted()

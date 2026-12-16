@@ -18,7 +18,8 @@ their ids on the Plugins page, which is how you find the number to put in TELEGR
 
 In the chat: a reply to anything about a station (its message, the bridge's notes on a message
 sent to it, your own earlier message to it) goes to that station.  Commands:
-/msg, /to, /who, /status, /mute, /block, /unmute, /help.
+/msg, /to, /who, /status, /mute, /block, /unmute, /cancel, /help.  A command sent without its
+callsign or text, as Telegram's "/" menu sends it, is answered with a question.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import httpx
 from sqlalchemy import func, select
@@ -50,6 +51,8 @@ SEND_TRIES = 3
 TRACK = 200  # sent messages we still report an acknowledgement for
 
 REMEMBER = 500  # posts in the chat we remember the station of, for replies
+ASK_S = 300  # how long a question we asked waits for its answer
+SUGGEST = 6  # callsigns offered as buttons under a question
 
 _CALL = re.compile(r"^[A-Z0-9]{1,9}(-[A-Z0-9]{1,2})?$")
 _PATTERN = re.compile(r"^[A-Z0-9*-]{1,12}$")  # a callsign, or one with * as a wildcard
@@ -64,29 +67,42 @@ _ABOUT = re.compile(
 _COMMAND = re.compile(r"^/(?P<cmd>[a-z]+)(?:@\w+)?(?:\s+(?P<rest>.*))?$", re.DOTALL)
 # What the bot answers to, with the line Telegram shows for each in its "/" menu.
 COMMANDS = {
-    "msg": "CALLSIGN text: send a new message over APRS",
-    "to": "CALLSIGN: send what you type next to that station (off to stop)",
-    "who": "CALLSIGN: when and where a station was last heard",
+    "msg": "Send a message: I ask who to, then what",
+    "to": "Pick a station; what you type next goes to it",
+    "who": "When and where a station was last heard",
     "status": "Connections, the transmit switch and unread messages",
-    "mute": "CALLSIGN: stop posting its messages here",
-    "block": "CALLSIGN: ignore its messages altogether",
-    "unmute": "CALLSIGN: take it off the muted and blocked lists",
+    "mute": "Stop posting a station's messages here",
+    "block": "Ignore a station's messages altogether",
+    "unmute": "Take a station off the muted and blocked lists",
+    "cancel": "Stop a question I asked",
     "help": "What I can do",
 }
 ALIASES = {"heard": "who", "unblock": "unmute"}
 HELP = (
     "Reply to anything here about a station to message it over APRS: its message, my notes "
     "about one you sent, or your own earlier message.\n"
-    "/msg CALLSIGN text: send a new message.\n"
-    "/to CALLSIGN: what you type next goes to that station, no reply needed; /to off stops. "
-    "Private chats only.\n"
-    "/who CALLSIGN: when and where it was last heard.\n"
+    "/msg: send a new message. I ask who to and what; or write /msg CALLSIGN text in one go.\n"
+    "/to: pick a station, and what you type next goes to it with no reply needed; /to off "
+    "stops. Private chats only.\n"
+    "/who: when and where a station was last heard.\n"
     "/status: connections, the transmit switch, unread messages.\n"
-    "/mute, /block, /unmute CALLSIGN: or send one as a reply to that station's message.\n"
+    "/mute, /block, /unmute: I ask which callsign, or send one as a reply to that station's "
+    "message. A callsign can follow any of these commands directly.\n"
     "/who and /mute also work as a reply to an alert; a plain reply to an alert sends nothing.\n"
+    "/cancel stops a question I asked.\n"
     f"APRS carries {aprs.MAX_MESSAGE_TEXT} characters per message; longer text is split, up to "
     f"{MAX_PARTS} messages."
 )
+
+
+class Asking(NamedTuple):
+    """A question the bot put to someone, waiting for their next message."""
+
+    cmd: str  # the command the answer completes
+    prefix: str  # what of it we already have (the callsign, when asking for the text)
+    prompt: int  # the Telegram message that asked
+    until: float  # time.monotonic() after which the answer is no longer expected
+    keyboard: bool  # buttons were shown, to be taken away again
 
 
 def ago(when: datetime) -> str:
@@ -148,6 +164,7 @@ class TelegramPlugin(Plugin):
         self.about: OrderedDict[int, str] = OrderedDict()
         self.current = ""  # /to CALLSIGN: where plain messages in a private chat go
         self.alert_posts: set[int] = set()  # alerts we posted: a plain reply to one sends nothing
+        self.asking: dict[tuple[Any, Any], Asking] = {}  # (chat id, user id) -> our open question
 
     async def stop(self) -> None:
         await self.http.aclose()
@@ -202,13 +219,17 @@ class TelegramPlugin(Plugin):
             )
         return body["result"]
 
-    async def _post(self, chat: Any, text: str, reply_to: int | None = None) -> dict[str, Any] | None:
+    async def _post(
+        self, chat: Any, text: str, reply_to: int | None = None, markup: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         """Send text to a chat, trying a few times.  None when it could not be sent."""
         params: dict[str, Any] = {
             "chat_id": chat,
             "text": text,
             "link_preview_options": {"is_disabled": True},
         }
+        if markup:
+            params["reply_markup"] = markup
         if reply_to is not None:
             params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         for attempt in range(SEND_TRIES):
@@ -359,8 +380,45 @@ class TelegramPlugin(Plugin):
         chat_id, msg_id = chat["id"], int(post["message_id"])
         private = chat.get("type") == "private"
 
+        key = (chat_id, sender.get("id"))
+        # Whatever they write next ends a question we asked them, answered or not.
+        asked = self.asking.pop(key, None)
+        if asked is not None and time.monotonic() > asked.until:
+            asked = None
+        buttons_up = asked is not None and asked.keyboard
+
         async def answer(text: str, about: str = "") -> None:
-            self._remember(await self._post(chat_id, text, msg_id), about)
+            nonlocal buttons_up
+            markup = {"remove_keyboard": True} if buttons_up else None  # take our buttons away again
+            buttons_up = False
+            self._remember(await self._post(chat_id, text, msg_id, markup), about)
+
+        async def ask(
+            cmd: str, prefix: str, question: str, hint: str, options: list[str] | None = None
+        ) -> None:
+            """Put a question; their next message completes ``cmd``.  In a private chat the
+            options are buttons to tap.  Elsewhere Telegram opens a reply to the question,
+            which is the only thing a bot in a group is sure to be shown."""
+            markup: dict[str, Any]
+            if private and options:
+                rows = [options[i : i + 3] for i in range(0, len(options), 3)]
+                markup = {
+                    "keyboard": [[{"text": o} for o in row] for row in rows],
+                    "one_time_keyboard": True,
+                    "resize_keyboard": True,
+                    "input_field_placeholder": hint,
+                }
+            else:
+                markup = {"force_reply": True, "selective": True, "input_field_placeholder": hint}
+            posted = await self._post(chat_id, question, msg_id, markup)
+            if posted is not None:
+                # Buttons from an earlier question may still be up (typed, not tapped, answer).
+                shown = bool(private and options) or buttons_up
+                self.asking[key] = Asking(
+                    cmd, prefix, int(posted.get("message_id") or 0), time.monotonic() + ASK_S, shown
+                )
+                while len(self.asking) > 50:
+                    self.asking.pop(next(iter(self.asking)))
 
         text = (post.get("text") or "").strip()
         replied = post.get("reply_to_message") or {}
@@ -371,8 +429,17 @@ class TelegramPlugin(Plugin):
         if cmd in ("start", "help"):
             await answer(HELP)
             return
+        if cmd == "cancel":
+            await answer("Stopped." if asked else "There was nothing to stop.")
+            return
         if cmd and cmd not in COMMANDS:
             return  # someone else's command
+        if asked is not None and not cmd and text:
+            # The answer to our question: a reply to it, or in a private chat simply what they
+            # wrote next.
+            to_question = int(replied.get("message_id") or 0) == asked.prompt
+            if to_question or (private and not replied):
+                cmd, rest, about = asked.cmd, f"{asked.prefix} {text}".strip(), ""
         # Without a command, the station is the one the replied-to post is about, or the one
         # chosen with /to.
         # A plain reply to an alert is a remark about it, not a message for that station.
@@ -391,12 +458,18 @@ class TelegramPlugin(Plugin):
             return
         if cmd == "msg":
             target, _, text = rest.partition(" ")
-            target = target.upper()
-            if not _CALL.match(target) or not text.strip():
-                await answer("Use: /msg CALLSIGN text")
+            target, text = target.upper() or about, text.strip()
+            if not target:
+                await ask("msg", "", "Who is the message for?", "Callsign", await self._recent())
+                return
+            if not _CALL.match(target):
+                await answer(f"{target} is not a callsign. /msg starts again.")
+                return
+            if not text:
+                await ask("msg", target, f"What should I send to {target}?", f"Message for {target}")
                 return
         elif cmd:
-            await self._command(cmd, rest, about, private, answer)
+            await self._command(cmd, rest, about, private, answer, ask)
             return
         if not text:
             await answer("Not sent: only text can go over APRS.")
@@ -433,6 +506,7 @@ class TelegramPlugin(Plugin):
         about: str,
         private: bool,
         answer: Callable[..., Awaitable[None]],
+        ask: Callable[..., Awaitable[None]],
     ) -> None:
         """Everything but /msg.  ``about`` is the station of the post this one replies to."""
         arg = rest.split()[0].upper() if rest else ""
@@ -448,13 +522,13 @@ class TelegramPlugin(Plugin):
                 self.current = ""
                 await answer("Plain messages no longer go anywhere.")
             elif not (arg or about):
-                await answer(
-                    f"What you type here goes to {self.current}. /to off stops that."
-                    if self.current
-                    else "Use: /to CALLSIGN, then just type. /to off stops."
+                now = f" It goes to {self.current} now; off stops that." if self.current else ""
+                options = await self._recent() + (["off"] if self.current else [])
+                await ask(
+                    "to", "", f"Which station should what you type here go to?{now}", "Callsign", options
                 )
             elif not _CALL.match(arg or about):
-                await answer("Use: /to CALLSIGN")
+                await answer(f"{arg or about} is not a callsign. /to starts again.")
             else:
                 self.current = arg or about
                 await answer(
@@ -463,10 +537,22 @@ class TelegramPlugin(Plugin):
                 )
             return
         call = arg or about
-        if not call or not _PATTERN.match(call):
-            await answer(
-                f"Use: /{cmd} CALLSIGN" + ("" if cmd == "who" else f", or reply /{cmd} to its message")
-            )
+        if not call:
+            cfg = self.ctx.station.cfg
+            if cmd == "unmute":
+                listed = [*cfg.mute_calls.splitlines(), *cfg.block_calls.splitlines()]
+                if not listed:
+                    await answer("Nobody is muted or blocked.")
+                    return
+                await ask(cmd, "", "Which callsign should come off the lists?", "Callsign", listed[:9])
+            elif cmd == "who":
+                await ask(cmd, "", "Which station?", "Callsign", await self._recent())
+            else:
+                senders = [c for c in await self._recent(incoming=True) if not self.ctx.is_muted(c)]
+                await ask(cmd, "", f"Which callsign should I {cmd}?", "Callsign", senders)
+            return
+        if not _PATTERN.match(call):
+            await answer(f"{call} is not a callsign. /{cmd} starts again.")
             return
         if cmd == "who":
             await answer(await self._who_text(call), call)
@@ -493,6 +579,23 @@ class TelegramPlugin(Plugin):
             await answer(f"{call} is off the lists, but a wildcard rule in Settings still covers it.")
         else:
             await answer(f"{call} is no longer muted or blocked.")
+
+    async def _recent(self, incoming: bool = False) -> list[str]:
+        """The stations messages were last exchanged with (or only received from), newest first:
+        the callsigns offered as buttons under a question."""
+        station = self.ctx.station
+        directions = ("in",) if incoming else ("in", "out")
+        async with station.sm() as s:
+            q = select(Message.direction, Message.source, Message.addressee)
+            q = q.where(Message.direction.in_(directions)).order_by(Message.ts.desc()).limit(300)
+            rows = (await s.execute(q)).all()
+        calls: list[str] = []
+        for direction, source, addressee in rows:
+            call = (addressee if direction == "out" else source).upper()
+            known = call in calls or call == station.mycall or call in station.cfg.groups
+            if _CALL.match(call) and not known:
+                calls.append(call)
+        return calls[:SUGGEST]
 
     async def _status_text(self) -> str:
         station = self.ctx.station

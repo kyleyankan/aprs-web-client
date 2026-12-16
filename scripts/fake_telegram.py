@@ -104,6 +104,7 @@ class FakeTelegram:
                 "from": {"id": 1, "is_bot": True, "username": "fake_aprs_bot"},
                 "text": params["text"],
                 "reply_to": (params.get("reply_parameters") or {}).get("message_id"),
+                "reply_markup": params.get("reply_markup"),
             }
             self._next_message += 1
             self.sent.append(message)

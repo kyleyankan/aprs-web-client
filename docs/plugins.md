@@ -81,19 +81,28 @@ The page then shows the bot's name, the chat, and counts of what has gone each w
   sending…", and later tells you whether the station acknowledged it.
 - **Carry on:** a reply to anything in the chat about a station goes to that station: its
   message, the bot's "sending…" and "acknowledged" notes, or your own earlier message to it.
-- **Start a conversation:** `/msg CALLSIGN text`.
-- **Just type:** in a private chat with the bot, `/to CALLSIGN` sends everything you type next to
-  that station, with no reply needed. `/to off` stops it, and a restart of the app stops it too.
+- **Start a conversation:** `/msg`. The bot asks who the message is for, then what it should
+  say. `/msg CALLSIGN text` does it in one go.
+- **Just type:** in a private chat with the bot, `/to` picks a station, and everything you type
+  next goes to it with no reply needed. `/to off` stops it, and a restart of the app stops it too.
+
+**Commands ask for what they need.** Telegram's "/" menu sends a command the moment you tap it,
+with nothing after it. So a command sent on its own is answered with a question, "Which
+station?", and your next message is the answer. In a private chat the stations you last
+exchanged messages with are offered as buttons; in a group Telegram opens a reply to the
+question, and only that reply counts. A question waits five minutes; `/cancel`, or any other
+command, drops it. You can still type the callsign after the command to skip the question.
 
 | Command | What it does |
 |---|---|
 | `/msg CALLSIGN text` | Sends a new message. |
-| `/to CALLSIGN` | Plain messages go to that station from now on. `/to off` stops; `/to` alone says where they go. Private chats only. |
+| `/to CALLSIGN` | Plain messages go to that station from now on. `/to off` stops. Private chats only. |
 | `/who CALLSIGN` | When and where a station was last heard, and on which connection. `W1AW` also finds `W1AW-9`. |
 | `/status` | The transmit switch, each connection, unread messages, and who is muted or blocked. |
 | `/mute CALLSIGN` | [Mutes](configuration.md#muted-and-blocked-callsigns) it: still acknowledged and kept, no longer posted in the chat. |
 | `/block CALLSIGN` | Blocks it: its messages are ignored and not acknowledged. |
 | `/unmute CALLSIGN` | Takes it off both lists. |
+| `/cancel` | Drops a question the bot asked. |
 | `/help` | Shows this in the chat. |
 
 `/who`, `/mute`, `/block` and `/unmute` need no callsign when you send them as a reply: they act
