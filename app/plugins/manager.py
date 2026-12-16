@@ -127,6 +127,11 @@ class PluginManager:
                 log.warning("PLUGINS names %r, but no such plugin was found", name)
                 continue
             if entry.cls is not None:
+                problem = internet_use(entry.cls)[2]
+                if problem:  # an operator must be able to tell what works with no internet
+                    entry.state, entry.error = "failed", problem
+                    log.warning("Plugin %s is off: %s", entry.name, problem)
+                    continue
                 await self._start(entry)
         running = [e.name for e in self.entries.values() if e.state == "running"]
         if self.enabled:
@@ -237,8 +242,8 @@ class PluginManager:
                     "title": (cls.title if cls else "") or entry.name,
                     "description": cls.description if cls else "",
                     # "required", "optional" or "" (none), and what it is used for.
-                    "internet": _internet(cls),
-                    "internet_note": str(cls.internet).strip() if cls else "",
+                    "internet": internet_use(cls)[0] if cls else "",
+                    "internet_note": internet_use(cls)[1] if cls else "",
                     "source": entry.source,
                     "enabled": entry.name in self.enabled,
                     "state": entry.state,
@@ -253,10 +258,33 @@ class PluginManager:
         return {"enabled": self.enabled, "dir": str(self.plugins_dir or ""), "plugins": out}
 
 
-def _internet(cls: type[Plugin] | None) -> str:
-    if cls is None or not str(cls.internet).strip():
-        return ""
-    return "required" if cls.internet_required else "optional"
+def internet_use(cls: type[Plugin]) -> tuple[str, str, str]:
+    """What a plugin class says about the internet: its use ("none", "optional", "required",
+    or "unknown" when it does not say properly), the sentence on what it uses it for, and what
+    is wrong with the statement ("" when it is in order)."""
+    what, required = cls.internet, cls.internet_required
+    if what is None:
+        return (
+            "unknown",
+            "",
+            'does not say whether it uses the internet: give the class internet = "" for none, '
+            "or a sentence on what it uses it for",
+        )
+    if not isinstance(what, str):
+        return "unknown", "", 'internet must be text: "" for none, or a sentence on what it is used for'
+    if not isinstance(required, bool):
+        return "unknown", "", "internet_required must be True or False"
+    note = what.strip()
+    if not note:
+        if required is False:
+            return (
+                "unknown",
+                "",
+                "says internet_required = False but not what it uses the internet for: "
+                "fill in internet, or drop internet_required",
+            )
+        return "none", "", ""
+    return ("required" if required else "optional"), note, ""
 
 
 def _describe(exc: BaseException) -> str:

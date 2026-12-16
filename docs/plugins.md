@@ -32,10 +32,17 @@ Plugins are off until you switch them on.
 The **Plugins** page lists every plugin the app found, whether it is running, what it reports
 about itself, and the reason when one could not start.
 
-A plugin that reaches out to the internet is marked 🌐 there, with a line on what it uses it for:
-"needs internet" when it does nothing without a connection (the Telegram bridge), "uses internet"
-when it only does more with one (Comeback alerts). A plugin with no mark works on a station that
-has no internet at all.
+Every plugin is marked there with what it needs of the internet:
+
+| Mark | Meaning | Built-in plugins |
+|---|---|---|
+| 🌐 needs internet | Does nothing without a connection. A line says what it uses it for. | Telegram bridge |
+| 🌐 uses internet | Does more with a connection, and still works without one. | Comeback alerts |
+| 📻 no internet needed | Works on a station that has no internet at all. | Digipeater watch, Noise and coverage watch, Daily digest |
+| ❔ internet use not stated | The plugin does not say, so the app does not start it. | |
+
+The daily digest itself needs no internet; reading it in Telegram goes through the Telegram
+bridge, which does.
 
 A plugin that fails does not take the station down: the failure is logged, counted on that page,
 and the rest of the app carries on.
@@ -339,7 +346,7 @@ class Ping(Plugin):
     name = "ping"                       # goes in PLUGINS=, and prefixes the settings
     title = "Ping"
     description = "Answers 'ping', and logs bulletins."
-    internet = ""                       # what it needs the internet for; nothing here
+    internet = ""                       # required: what it uses the internet for; "" = nothing
 
     async def start(self):
         self.answer = self.ctx.setting("answer", "pong")   # the variable PING_ANSWER
@@ -368,8 +375,8 @@ class Ping(Plugin):
 |---|---|
 | `name` | The plugin's id: what goes in `PLUGINS=`, and the prefix of its settings. Lower-case letters, digits and `_`. |
 | `title`, `description` | What the Plugins page calls it, and a line about what it does. |
-| `internet` | A sentence on what the plugin uses the internet for. Leave it empty for a plugin that uses none. The Plugins page marks the plugin "needs internet" and shows the sentence, so someone running the station off the grid knows what will not work. |
-| `internet_required` | Set it to `False` when the plugin still does part of its job offline; the page then says "uses internet". |
+| `internet` | **Required.** A sentence on what the plugin uses the internet for, or `""` when it uses none. The Plugins page shows the mark and the sentence, so someone running a station with no internet knows what will not work. A plugin that leaves it out is not started, and the page says why. |
+| `internet_required` | Only for a plugin that uses the internet: set it to `False` when the plugin still does part of its job offline; the page then says "uses internet". |
 
 Every method is optional.
 

@@ -230,6 +230,8 @@ const PLUGIN_STATE = {
 const PLUGIN_INTERNET = {
   required: '<span class="pill warn" title="This plugin does nothing without an internet connection">🌐 needs internet</span>',
   optional: '<span class="pill" title="This plugin does more with an internet connection, and still works without one">🌐 uses internet</span>',
+  none: '<span class="pill ok" title="This plugin works on a station with no internet connection">📻 no internet needed</span>',
+  unknown: '<span class="pill bad" title="This plugin does not say whether it uses the internet, so it is not started">❔ internet use not stated</span>',
 };
 async function loadPlugins() {
   let data;
@@ -247,7 +249,7 @@ async function loadPlugins() {
       <div class="plugin-head"><b>${esc(p.title)}</b> <code>${esc(p.name)}</code> ${PLUGIN_STATE[p.state] || ""} ${net}
         <span class="small muted">${esc(p.source)}</span></div>
       ${p.description ? `<div class="small">${esc(p.description)}</div>` : ""}
-      ${net && p.internet_note ? `<div class="small muted">🌐 ${esc(p.internet_note)}</div>` : ""}
+      ${p.internet_note ? `<div class="small muted">🌐 ${esc(p.internet_note)}</div>` : ""}
       <div class="small plugin-facts">${facts}${trouble}${how}</div></div>`;
   }).join("") : '<span class="muted">No plugins found.</span>';
 }

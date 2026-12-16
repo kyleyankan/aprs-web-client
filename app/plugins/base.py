@@ -114,11 +114,12 @@ class Plugin:
     name: ClassVar[str] = ""
     title: ClassVar[str] = ""
     description: ClassVar[str] = ""
-    # What the plugin uses the internet for, in a sentence; leave empty when it uses none.  The
-    # Plugins page shows it, so the operator of an off-grid station knows what will not work.
-    internet: ClassVar[str] = ""
+    # Every plugin must say whether it uses the internet: a sentence on what for, or "" for
+    # none.  The Plugins page shows it, so the operator of an off-grid station knows what will
+    # not work.  A plugin that does not say is not started.
+    internet: ClassVar[str | None] = None
     # False when the plugin still does part of its job without the internet: the page then
-    # says "uses internet" instead of "needs internet".
+    # says "uses internet" instead of "needs internet".  Only for a plugin that uses it.
     internet_required: ClassVar[bool] = True
 
     def __init__(self, ctx: PluginContext) -> None:

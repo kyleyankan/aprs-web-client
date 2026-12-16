@@ -38,6 +38,7 @@ class DigiWatchPlugin(Plugin):
     name = "digiwatch"
     title = "Digipeater watch"
     description = "Alerts you when a digipeater your radios rely on goes silent, and when it is back."
+    internet = ""  # none: only what the radios hear counts, never APRS-IS
 
     CHECK_S: ClassVar[float] = 300.0  # how often to look for one that has gone silent
     CHOOSE_S: ClassVar[float] = 3600.0  # how often to pick the digipeaters again

@@ -42,6 +42,7 @@ class CoveragePlugin(Plugin):
     name = "coverage"
     title = "Noise and coverage watch"
     description = "Alerts you when a radio hears clearly less than is usual for the time of day."
+    internet = ""  # none: it counts what the radios themselves hear
 
     CHECK_S: ClassVar[float] = 900.0
     FIRST_CHECK_S: ClassVar[float] = 60.0

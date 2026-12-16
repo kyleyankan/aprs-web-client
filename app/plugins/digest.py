@@ -37,6 +37,7 @@ class DigestPlugin(Plugin):
     name = "digest"
     title = "Daily digest"
     description = "A summary of the last 24 hours, once a day, on the bell and in your Telegram chat."
+    internet = ""  # none: it reads the app's own log (the Telegram bridge does the posting)
 
     async def start(self) -> None:
         at = re.match(r"^(\d{1,2}):(\d{2})$", self.ctx.setting("at", "08:00"))

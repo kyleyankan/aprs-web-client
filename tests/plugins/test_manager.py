@@ -19,6 +19,7 @@ class Recorder(Plugin):
     name = "recorder"
     title = "Recorder"
     description = "Remembers what it was told."
+    internet = ""
 
     async def start(self):
         if self.ctx.flag("refuse"):
@@ -73,12 +74,12 @@ async def test_finds_plugins_and_runs_only_those_switched_on(tmp_path: Path) -> 
     # What needs the internet is said for every plugin found, running or not.
     net = {p["name"]: (p["internet"], bool(p["internet_note"])) for p in state["plugins"]}
     assert net == {
-        "recorder": ("", False),
+        "recorder": ("none", False),
         "telegram": ("required", True),
         "comeback": ("optional", True),
-        "coverage": ("", False),  # the three that watch the station work from its own radios
-        "digest": ("", False),
-        "digiwatch": ("", False),
+        "coverage": ("none", False),  # the three that watch the station work from its own radios
+        "digest": ("none", False),
+        "digiwatch": ("none", False),
     }
     assert entry(state, "telegram")["source"] == "built in" and entry(state, "telegram")["state"] == "off"
     assert entry(state, "recorder")["state"] == "off" and entry(state, "recorder")["title"] == "Recorder"
@@ -143,7 +144,7 @@ async def test_a_plugin_that_falls_behind_drops_events_instead_of_holding_the_st
     monkeypatch.setattr(manager_module, "QUEUE_SIZE", 3)
     (tmp_path / "slow.py").write_text(
         "import asyncio\nfrom app.plugins import Plugin\n"
-        "class Slow(Plugin):\n    name = 'slow'\n"
+        "class Slow(Plugin):\n    name = 'slow'\n    internet = ''\n"
         "    async def on_packet(self, data):\n        await asyncio.sleep(30)\n"
     )
     mgr = make(tmp_path, "slow")
@@ -158,7 +159,8 @@ async def test_a_plugin_that_falls_behind_drops_events_instead_of_holding_the_st
 
 async def test_a_folder_plugin_replaces_a_built_in_of_the_same_name(tmp_path: Path) -> None:
     (tmp_path / "mine.py").write_text(
-        "from app.plugins import Plugin\nclass Mine(Plugin):\n    name = 'telegram'\n    title = 'My own'\n"
+        "from app.plugins import Plugin\nclass Mine(Plugin):\n"
+        "    name = 'telegram'\n    title = 'My own'\n    internet = ''\n"
     )
     mgr = make(tmp_path, "telegram")
     await mgr.start()
@@ -195,5 +197,51 @@ async def test_the_example_in_the_docs_works(tmp_path: Path) -> None:
     assert sent == [("W1AW", "pong back")]
     assert (
         entry(mgr.state(), "ping")["status"] == {"Answered": 1} and entry(mgr.state(), "ping")["errors"] == 0
+    )
+    await mgr.stop()
+
+
+def test_every_built_in_plugin_says_whether_it_uses_the_internet(tmp_path: Path) -> None:
+    mgr = make(tmp_path, "")
+    mgr.discover()
+    assert len(mgr.entries) >= 5
+    for found in mgr.entries.values():
+        assert found.cls is not None, found.error
+        use, note, problem = manager_module.internet_use(found.cls)
+        assert problem == "", f"{found.name}: {problem}"
+        assert "internet" in vars(found.cls), f"{found.name} must state it in its own class"
+        assert use in ("none", "optional", "required")
+        assert bool(note) == (use != "none")
+
+
+async def test_a_plugin_that_does_not_state_its_internet_use_is_not_started(tmp_path: Path) -> None:
+    head = "from app.plugins import Plugin\nclass P(Plugin):\n"
+    start = "    async def start(self):\n        raise RuntimeError('must never be started')\n"
+    (tmp_path / "silent.py").write_text(f"{head}    name = 'silent'\n{start}")
+    (tmp_path / "vague.py").write_text(
+        f"{head}    name = 'vague'\n    internet = ''\n    internet_required = False\n{start}"
+    )
+    (tmp_path / "wrong.py").write_text(f"{head}    name = 'wrong'\n    internet = True\n{start}")
+    (tmp_path / "odd.py").write_text(
+        f"{head}    name = 'odd'\n    internet = 'Gets weather.'\n    internet_required = 'no'\n{start}"
+    )
+    (tmp_path / "fine.py").write_text(f"{head}    name = 'fine'\n    internet = 'Fetches the weather.'\n")
+    mgr = make(tmp_path, "silent,vague,wrong,odd,fine")
+    await mgr.start()
+    state = mgr.state()
+    for name, why in (
+        ("silent", "does not say whether it uses the internet"),
+        ("vague", "says internet_required = False but not what it uses the internet for"),
+        ("wrong", "internet must be text"),
+        ("odd", "internet_required must be True or False"),
+    ):
+        found = entry(state, name)
+        assert found["state"] == "failed" and found["error"].startswith(why), found
+        assert found["internet"] == "unknown" and found["internet_note"] == ""
+    fine = entry(state, "fine")
+    assert (fine["state"], fine["internet"], fine["internet_note"]) == (
+        "running",
+        "required",
+        "Fetches the weather.",
     )
     await mgr.stop()
