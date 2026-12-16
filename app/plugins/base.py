@@ -21,7 +21,7 @@ _REMEMBER = 2000  # how many keys Plugin.first_time keeps
 
 
 class PluginError(RuntimeError):
-    """Raise from ``start`` to stay switched off; the text is shown on the Settings page."""
+    """Raise from ``start`` to stay switched off; the text is shown on the Plugins page."""
 
 
 class PluginContext:
@@ -70,6 +70,17 @@ class PluginContext:
                 if not wanted
                 or any(fnmatch.fnmatchcase(n.upper(), p) for p in wanted for n in (r.name, r.source) if n)
             ]
+
+    def is_muted(self, call: str) -> bool:
+        """Has the operator muted or blocked this callsign?  A plugin that passes messages on
+        should leave these out."""
+        return self.station.is_muted(call)
+
+    async def set_quiet(self, call: str, how: str) -> None:
+        """Mute a callsign ("mute"), block it ("block"), or take it off both lists ("none"), as
+        the buttons on a conversation do.  ``*`` is a wildcard.  Raises ValueError for a bad
+        pattern."""
+        await self.station.set_quiet(call, how)
 
     async def alert(self, station: str, text: str, kind: str = "") -> dict[str, Any]:
         """Put an alert on the bell in the header.  ``station`` is the callsign a click on it
@@ -132,7 +143,7 @@ class Plugin:
             await handler(data)
 
     def status(self) -> dict[str, Any]:
-        """A few facts for the Settings page: {"label": value}.  Never put secrets in it."""
+        """A few facts for the Plugins page: {"label": value}.  Never put secrets in it."""
         return {}
 
     def first_time(self, kind: str, ident: Any) -> bool:

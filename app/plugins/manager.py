@@ -221,7 +221,7 @@ class PluginManager:
 
     # ----------------------------------------------------------------- state
     def state(self) -> dict[str, Any]:
-        """For the Settings page and ``GET /api/plugins``."""
+        """For the Plugins page and ``GET /api/plugins``."""
         out = []
         for entry in sorted(self.entries.values(), key=lambda e: (e.state == "off", e.name)):
             cls = entry.cls

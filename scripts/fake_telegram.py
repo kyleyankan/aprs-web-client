@@ -29,7 +29,8 @@ class FakeTelegram:
     def __init__(self, token: str = "", max_wait: float = 25.0) -> None:
         self.token = token  # empty: any token is accepted
         self.max_wait = max_wait
-        self.sent: list[dict[str, Any]] = []  # what the bot posted
+        self.sent: list[dict[str, Any]] = []
+        self.commands: list[dict[str, Any]] = []  # the bot's "/" menu  # what the bot posted
         self.updates: list[dict[str, Any]] = []  # waiting to be fetched by the bot
         self.polls = 0
         self._next_message = 1
@@ -88,6 +89,9 @@ class FakeTelegram:
         params: dict[str, Any] = (await request.json()) if raw else dict(request.query_params)
         if method == "getMe":
             return _ok({"id": 1, "is_bot": True, "first_name": "Fake", "username": "fake_aprs_bot"})
+        if method == "setMyCommands":
+            self.commands = list(params.get("commands") or [])
+            return _ok(True)
         if method == "getUpdates":
             return _ok(await self._get_updates(params))
         if method == "sendMessage":

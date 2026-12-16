@@ -94,6 +94,10 @@ Good to know:
   open the conversation, and your browser shows a notification if you allowed it and the page is
   in the background.
 - **Show overheard traffic** lists messages between other stations.
+- **Mute** and **Block**, at the top of a conversation, deal with a sender you would rather not
+  hear from. Muted: their messages are still acknowledged and kept, without notifications or an
+  unread count. Blocked: their messages are ignored, with nothing acknowledged or kept. The same
+  buttons undo it, and [Settings](configuration.md#muted-and-blocked-callsigns) has both lists.
 
 A message that is never acknowledged usually did not reach the other station, or its
 acknowledgement did not reach you. [Troubleshooting](troubleshooting.md#messages-are-never-acknowledged)

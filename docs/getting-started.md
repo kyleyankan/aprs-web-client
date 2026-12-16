@@ -277,6 +277,7 @@ None of this is needed to get going:
 | **Station** | A status beacon (a line of text sent on its own schedule), and whether to answer APRS queries |
 | **Messages** | Canned replies, the group names you listen to, bulletin groups to follow, an away auto-reply |
 | **Alerts** | A watch list of callsigns, an alert when a new station appears within a distance, emergency alerts, a sound |
+| **Muted and blocked callsigns** | Senders whose messages should not notify you, or should be ignored altogether |
 | **Units** | Miles or kilometers, °F or °C, for this browser |
 | **Map clutter** | Patterns for stations to hide from the map |
 

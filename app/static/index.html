@@ -21,6 +21,7 @@
         <button class="tab" data-view="weather" role="tab"><span class="ico">🌦️</span>Weather</button>
         <button class="tab" data-view="stats" role="tab"><span class="ico">📊</span>Stats</button>
         <button class="tab" data-view="settings" role="tab"><span class="ico">⚙️</span><span class="desk-only">⚙ </span>Settings</button>
+        <button class="tab" data-view="plugins" role="tab"><span class="ico">🧩</span>Plugins</button>
         <button class="tab" data-view="offline" role="tab"><span class="ico">💾</span>Offline maps <span class="badge info" id="dl-badge" hidden>…</span></button>
       </div>
       <button type="button" class="tab more-btn" id="more-btn" aria-haspopup="true"><span class="ico">☰</span><span id="more-label">More</span></button>
@@ -503,6 +504,17 @@
               <label class="check"><input type="checkbox" id="cfg-alert-emerg"> Alert on Mic-E Emergency status</label>
               <label class="check"><input type="checkbox" id="pref-sound"> Play a sound (this browser only)</label>
             </div>
+            <h2 style="margin-top:20px">Muted and blocked callsigns</h2>
+            <div class="form">
+              <label>Muted (one callsign per line, * = wildcard)
+                <textarea id="cfg-mute" rows="2" maxlength="2000" placeholder="N1ABC-7"></textarea></label>
+              <label>Blocked (one callsign per line, * = wildcard)
+                <textarea id="cfg-block" rows="2" maxlength="2000" placeholder="N1ABC-*"></textarea></label>
+              <p class="hint"><b>Muted:</b> their messages are acknowledged and kept, but you get no notification
+                or unread count, and they are not posted to Telegram. <b>Blocked:</b> their messages, queries and
+                bulletins are ignored: nothing is acknowledged, answered or kept. Both can also be set from the
+                top of a conversation.</p>
+            </div>
             <h2 style="margin-top:20px">Units</h2>
             <div class="form">
               <label>Distances and weather
@@ -515,13 +527,6 @@
                 <textarea id="cfg-hide" rows="3" maxlength="2000" placeholder="WORK*&#10;N1ABC-15"></textarea></label>
               <p class="hint">Hidden stations are still received and stored. Tick “Hidden” on the map to see them.</p>
             </div>
-          </div>
-          <div class="card grow" id="plugins-card" style="flex-basis:100%">
-            <h2>Plugins</h2>
-            <div id="plugins-list" class="plugins"><span class="muted">Loading…</span></div>
-            <p class="hint">Add-ons that react to what the station hears. They are switched on with
-              <code>PLUGINS=</code> in <code>.env</code>, and each takes its own settings from there:
-              see <code>docs/plugins.md</code>. A change needs the app restarted.</p>
           </div>
           <div class="card grow save-card">
             <h2>Save</h2>
@@ -538,6 +543,20 @@
     </section>
 
     <!-- ================= OFFLINE MAPS ================= -->
+    <section class="view" id="view-plugins">
+      <div class="page">
+        <div class="card" id="plugins-card">
+          <h2>Plugins</h2>
+          <p class="hint">Add-ons that react to what the station hears: which ones were found, which are
+            running, and what each is doing.</p>
+          <div id="plugins-list" class="plugins"><span class="muted">Loading…</span></div>
+          <p class="hint">Plugins are switched on with <code>PLUGINS=</code> in <code>.env</code>, and each
+            takes its own settings from there: see <code>docs/plugins.md</code>. A change needs the app
+            restarted.</p>
+        </div>
+      </div>
+    </section>
+
     <section class="view" id="view-offline">
       <div class="page">
         <div class="cols">

@@ -2155,3 +2155,67 @@ async def test_v1_heat_map_picture(env: tuple[httpx.AsyncClient, TncStub, AprsSt
     station.settings.api_key = "s3cret"
     assert (await client.get(url)).status_code == 401
     assert opened(await client.get(url, params={**bare, "key": "s3cret"})).size == (400, 300)
+
+
+async def test_muted_and_blocked_callsigns(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
+    client, stub, _ = env
+
+    async def save(**changes: object) -> None:
+        cfg = (await client.get("/api/config")).json()
+        r = await client.put("/api/config", json=cfg | changes)
+        assert r.status_code == 200, r.text
+
+    async def next_ack() -> aprs.AprsPacket:
+        while (tx := await stub.next_tx()).type != "ack":
+            assert tx.addressee is None or not tx.addressee.startswith("K9BAD")
+        return tx
+
+    async def unread() -> int:
+        return int((await client.get("/api/messages/unread")).json()["unread"])
+
+    await stub.send("W1AW", ":N0TEST-5 :ping{42")
+    assert (await next_ack()).addressee == "W1AW"
+    assert await unread() == 1
+
+    # Muting clears what they already sent; later messages are acked and kept, but arrive read.
+    await save(mute_calls="w1aw")
+    assert (await client.get("/api/config")).json()["mute_calls"] == "W1AW"
+    assert await unread() == 0
+    await stub.send("W1AW", ":N0TEST-5 :ping{43")
+    assert (await next_ack()).msgno == "43"
+    msgs = (await client.get("/api/messages")).json()
+    assert sorted(m["msgno"] for m in msgs) == ["42", "43"] and all(m["read"] for m in msgs)
+    assert await unread() == 0
+
+    # A muted station raises no watch-list alert; others still do.
+    await save(watch_calls="W1AW\nW3OK")
+    await stub.send("W1AW", "!4007.40N/07525.93W-Muted")
+    await stub.send("W3OK", "!4007.40N/07525.93W-Fine")
+
+    async def alerted() -> bool:
+        return bool((await client.get("/api/alerts")).json())
+
+    await eventually(alerted)
+    assert [a["station"] for a in (await client.get("/api/alerts")).json()] == ["W3OK"]
+
+    # Blocked (by wildcard): no ack, no query answer, nothing kept, bulletins dropped.
+    await save(block_calls="k9bad*", mute_calls="")
+    await stub.send("K9BAD-7", ":N0TEST-5 :ping{1")
+    await stub.send("K9BAD-7", ":N0TEST-5 :?APRSP")
+    await stub.send("K9BAD-7", ":BLN1     :Buy my antenna")
+    await stub.send("K9BAD-7", ":W3OK     :overheard spam{2")
+    await stub.send("W3OK", ":N0TEST-5 :Hello{7")
+    ack = await next_ack()  # the first thing sent since: K9BAD-7 got nothing
+    assert (ack.addressee, ack.msgno) == ("W3OK", "7")
+    msgs = (await client.get("/api/messages?include_overheard=true")).json()
+    assert all(m["source"] != "K9BAD-7" for m in msgs) and any(m["source"] == "W3OK" for m in msgs)
+    assert (await client.get("/api/bulletins")).json() == []
+    assert await unread() == 1  # W3OK's: unmuting W1AW did not bring its old ones back
+
+    # Unblocked again, they are heard.
+    await save(block_calls="")
+    await stub.send("K9BAD-7", ":N0TEST-5 :sorry{3")
+    assert (await next_ack()).addressee == "K9BAD-7"
+
+    cfg = (await client.get("/api/config")).json()
+    assert (await client.put("/api/config", json=cfg | {"block_calls": "bad call!"})).status_code == 422

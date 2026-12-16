@@ -22,7 +22,7 @@ Plugins are off until you switch them on.
    docker compose up -d
    ```
 
-**Settings → Plugins** lists every plugin the app found, whether it is running, what it reports
+The **Plugins** page lists every plugin the app found, whether it is running, what it reports
 about itself, and the reason when one could not start.
 
 A plugin that fails does not take the station down: the failure is logged, counted on that page,
@@ -55,7 +55,7 @@ Are you on tonight?
    ```
 
 4. Restart the app, then write anything to the bot in that chat (in a group, write `/help@yourbot`).
-5. Open **Settings → Plugins**. The chat appears under "Other chats that wrote to the bot" with
+5. Open the **Plugins** page. The chat appears under "Other chats that wrote to the bot" with
    its id, a number such as `-1001234567890`. Add it to `.env` and restart once more:
 
    ```
@@ -79,11 +79,30 @@ The page then shows the bot's name, the chat, and counts of what has gone each w
 
 - **Answer a station:** reply to the message the bot posted. The bot notes "📡 To W1AW-7:
   sending…", and later tells you whether the station acknowledged it.
-- **Start a conversation:** `/msg CALLSIGN text`. In a group, write `/msg@yourbot CALLSIGN text`,
-  or make the bot an administrator: Telegram only shows a bot the group's commands addressed to
-  it and the replies to its own messages.
-- **Carry on:** reply to the bot's "sending…" note to write to the same station again.
-- `/help` shows this in the chat.
+- **Carry on:** a reply to anything in the chat about a station goes to that station: its
+  message, the bot's "sending…" and "acknowledged" notes, or your own earlier message to it.
+- **Start a conversation:** `/msg CALLSIGN text`.
+- **Just type:** in a private chat with the bot, `/to CALLSIGN` sends everything you type next to
+  that station, with no reply needed. `/to off` stops it, and a restart of the app stops it too.
+
+| Command | What it does |
+|---|---|
+| `/msg CALLSIGN text` | Sends a new message. |
+| `/to CALLSIGN` | Plain messages go to that station from now on. `/to off` stops; `/to` alone says where they go. Private chats only. |
+| `/who CALLSIGN` | When and where a station was last heard, and on which connection. `W1AW` also finds `W1AW-9`. |
+| `/status` | The transmit switch, each connection, unread messages, and who is muted or blocked. |
+| `/mute CALLSIGN` | [Mutes](configuration.md#muted-and-blocked-callsigns) it: still acknowledged and kept, no longer posted in the chat. |
+| `/block CALLSIGN` | Blocks it: its messages are ignored and not acknowledged. |
+| `/unmute CALLSIGN` | Takes it off both lists. |
+| `/help` | Shows this in the chat. |
+
+`/who`, `/mute`, `/block` and `/unmute` need no callsign when you send them as a reply: they act
+on the station of the post you reply to, an alert included. A plain reply to an alert sends
+nothing: it is taken as a remark, not a message for that station.
+
+The commands also appear in Telegram's "/" menu. In a group, write `/msg@yourbot CALLSIGN text`,
+or make the bot an administrator: Telegram only shows a bot the group's commands addressed to it
+and the replies to its own messages.
 
 What you send from Telegram is an ordinary message: it shows on the Messages page, is retried
 until it is acknowledged, and follows the transmit switch in the header.
@@ -95,7 +114,8 @@ The bridge refuses, and says so in the chat, when:
   was down;
 - it has no text (a photo, a sticker);
 - transmit is off, or no callsign is set;
-- the writer is not in `TELEGRAM_ALLOWED_USERS`.
+- the writer is not in `TELEGRAM_ALLOWED_USERS`. That list covers every command but `/help`, the
+  ones that only look something up included.
 
 Anything from a chat other than `TELEGRAM_CHAT_ID` is ignored.
 
@@ -142,7 +162,7 @@ SSID of that callsign.
 - A pattern with fewer than 4 characters before its `*`, such as `K3*`, is followed only within
   your usual coverage and is not asked of APRS-IS: it would bring in every such station on earth.
 
-**Settings → Plugins** shows who is being followed, who is silent now and for how long, who has
+The **Plugins** page shows who is being followed, who is silent now and for how long, who has
 never been heard, and exactly what was added to the APRS-IS filter.
 
 | Variable | Default | Meaning |
@@ -206,12 +226,12 @@ Every method is optional.
 
 | Method | When it is called |
 |---|---|
-| `async start()` | Once, as the app starts. Read settings here. Raise `PluginError("why")` to stay off with that reason on the Settings page. Keep it quick. |
+| `async start()` | Once, as the app starts. Read settings here. Raise `PluginError("why")` to stay off with that reason on the Plugins page. Keep it quick. |
 | `async run()` | A background job for as long as the app runs, such as polling a service. If it raises it is started again after a pause that grows from 5 seconds to 5 minutes. Returning ends it. |
 | `async stop()` | Once, as the app shuts down. |
 | `async on_<event>(data)` | For each live event of that name: see below. |
 | `async on_event(event, data)` | Every event. The default calls `on_<event>`; override it to see them all. |
-| `status()` | A few `{"label": value}` facts for the Settings page. Never include secrets. |
+| `status()` | A few `{"label": value}` facts for the Plugins page. Never include secrets. |
 
 ### Events
 
@@ -245,6 +265,8 @@ Times are text in ISO 8601 form, in UTC. `via` holds the ids of the connections 
 | `await self.ctx.alert(station, text)` | Puts an alert on the bell. `station` is the callsign a click on it opens. Its kind is the plugin's name; other plugins see it as an `alert` event, which is how the Telegram bridge posts it. |
 | `await self.ctx.add_aprsis_filter(terms)` | Asks the APRS-IS connections for more than their usual area, in [APRS-IS filter](https://www.aprs-is.net/javAPRSFilter.aspx) terms such as `b/W1AW-11`. It replaces what the plugin asked for before, and the connections log in again when it changes. |
 | `await self.ctx.find_stations("W1AW*")` | The stations and objects the app knows whose name or sender matches, in the shape of the `station` event. |
+| `await self.ctx.set_quiet(call, how)` | Mutes a callsign (`"mute"`), blocks it (`"block"`) or takes it off both lists (`"none"`), as the buttons on a conversation do. |
+| `self.ctx.is_muted(call)` | Whether the operator has muted or blocked that callsign. A plugin that passes messages on should leave those out; the Telegram bridge does. |
 | `self.ctx.mycall` | The station's callsign. |
 | `self.ctx.connection_names(via)` | Connection ids as their names. |
 | `self.log` | A logger; its lines appear in `docker compose logs web`. |
@@ -258,7 +280,7 @@ Times are text in ISO 8601 form, in UTC. `via` holds the ids of the connections 
   plain `requests` call stalls the whole station.
 - **Events come one at a time**, in order, per plugin. A handler that takes long delays only its
   own plugin; one that takes more than a minute is abandoned and counted as an error. A plugin
-  more than 1000 events behind loses the newest ones, and the Settings page says so.
+  more than 1000 events behind loses the newest ones, and the Plugins page says so.
 - **Errors are contained.** An exception in a handler is logged and counted, and the next event
   is still delivered.
 - **Think before transmitting.** Anything a plugin sends goes on the air under your callsign. Never

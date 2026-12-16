@@ -14,22 +14,32 @@ Settings (environment variables):
     TELEGRAM_API_URL        another Bot API server (default: https://api.telegram.org)
 
 With a token but no chat id, the plugin only watches for chats that write to the bot and shows
-their ids on the Settings page, which is how you find the number to put in TELEGRAM_CHAT_ID.
+their ids on the Plugins page, which is how you find the number to put in TELEGRAM_CHAT_ID.
+
+In the chat: a reply to anything about a station (its message, the bridge's notes on a message
+sent to it, your own earlier message to it) goes to that station.  Commands:
+/msg, /to, /who, /status, /mute, /block, /unmute, /help.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any, ClassVar
 
 import httpx
+from sqlalchemy import func, select
 
+from app.models import Message
 from app.plugins.base import Plugin, PluginError
 from app.services import aprs
+from app.services.packet_info import haversine_km
 from app.services.station import TxDisabled
 from app.services.tnc import TncNotConnected
 
@@ -39,16 +49,53 @@ MAX_PARTS = 3  # the most APRS messages one Telegram message may turn into
 SEND_TRIES = 3
 TRACK = 200  # sent messages we still report an acknowledgement for
 
+REMEMBER = 500  # posts in the chat we remember the station of, for replies
+
 _CALL = re.compile(r"^[A-Z0-9]{1,9}(-[A-Z0-9]{1,2})?$")
-# The first line of what we post, which is how a reply finds the station to answer.
-_HEADER = re.compile(r"^(?:✉️ (?P<src>\S+) → \S+|📡 To (?P<to>[A-Z0-9-]+):)")
+_PATTERN = re.compile(r"^[A-Z0-9*-]{1,12}$")  # a callsign, or one with * as a wildcard
+# The first line of what we post names the station it is about, which is how a reply finds the
+# station to answer even after a restart has emptied the bridge's memory of the chat.
+_ABOUT = re.compile(
+    r"^(?:✉️ (?P<src>\S+) → \S+"
+    r"|📡 To (?P<to>[A-Z0-9-]+):"
+    r"|[✓✗] (?P<ack>[A-Z0-9-]+) (?:acknowledged|rejected) it"
+    r"|✗ No acknowledgement from (?P<noack>[A-Z0-9-]+) )"
+)
 _COMMAND = re.compile(r"^/(?P<cmd>[a-z]+)(?:@\w+)?(?:\s+(?P<rest>.*))?$", re.DOTALL)
+# What the bot answers to, with the line Telegram shows for each in its "/" menu.
+COMMANDS = {
+    "msg": "CALLSIGN text: send a new message over APRS",
+    "to": "CALLSIGN: send what you type next to that station (off to stop)",
+    "who": "CALLSIGN: when and where a station was last heard",
+    "status": "Connections, the transmit switch and unread messages",
+    "mute": "CALLSIGN: stop posting its messages here",
+    "block": "CALLSIGN: ignore its messages altogether",
+    "unmute": "CALLSIGN: take it off the muted and blocked lists",
+    "help": "What I can do",
+}
+ALIASES = {"heard": "who", "unblock": "unmute"}
 HELP = (
-    "Reply to a message I posted to answer that station over APRS.\n"
+    "Reply to anything here about a station to message it over APRS: its message, my notes "
+    "about one you sent, or your own earlier message.\n"
     "/msg CALLSIGN text: send a new message.\n"
-    "APRS carries 67 characters per message; longer text is split, up to "
+    "/to CALLSIGN: what you type next goes to that station, no reply needed; /to off stops. "
+    "Private chats only.\n"
+    "/who CALLSIGN: when and where it was last heard.\n"
+    "/status: connections, the transmit switch, unread messages.\n"
+    "/mute, /block, /unmute CALLSIGN: or send one as a reply to that station's message.\n"
+    "/who and /mute also work as a reply to an alert; a plain reply to an alert sends nothing.\n"
+    f"APRS carries {aprs.MAX_MESSAGE_TEXT} characters per message; longer text is split, up to "
     f"{MAX_PARTS} messages."
 )
+
+
+def ago(when: datetime) -> str:
+    minutes = int((datetime.now(UTC) - when).total_seconds() // 60)
+    if minutes < 1:
+        return "just now"
+    if minutes < 90:
+        return f"{minutes} min ago"
+    return f"{minutes // 60} h ago" if minutes < 48 * 60 else f"{minutes // 1440} days ago"
 
 
 class TelegramError(RuntimeError):
@@ -97,6 +144,10 @@ class TelegramPlugin(Plugin):
         self.seen_chats: OrderedDict[str, str] = OrderedDict()  # chats that wrote to the bot but aren't ours
         # APRS message row id -> (chat id, Telegram message id) of the request that caused it.
         self.pending: OrderedDict[int, tuple[Any, int]] = OrderedDict()
+        # Telegram message id -> the station that post is about, so a reply to it finds the station.
+        self.about: OrderedDict[int, str] = OrderedDict()
+        self.current = ""  # /to CALLSIGN: where plain messages in a private chat go
+        self.alert_posts: set[int] = set()  # alerts we posted: a plain reply to one sends nothing
 
     async def stop(self) -> None:
         await self.http.aclose()
@@ -113,6 +164,8 @@ class TelegramPlugin(Plugin):
             out["Replies"] = "sent over APRS" if self.replies else "off"
             if self.replies:
                 out["Sent over APRS"] = self.transmitted
+                if self.current:
+                    out["Plain messages go to"] = self.current
                 out["Who may transmit"] = (
                     ", ".join(str(u) for u in sorted(self.allowed)) if self.allowed else "anyone in the chat"
                 )
@@ -177,19 +230,48 @@ class TelegramPlugin(Plugin):
         if m["direction"] == "out":
             await self._report_outcome(m)
             return
-        if m["direction"] != "in" or not self.chat or not self.first_time("message", m["id"]):
+        if m["direction"] != "in" or not self.chat or self.ctx.is_muted(m["source"]):
+            return  # muted and blocked senders stay out of the chat too
+        if not self.first_time("message", m["id"]):
             return
         heard = self.ctx.connection_names(m.get("via"))
         text = f"✉️ {m['source']} → {m['addressee']}\n{m['text']}" + (f"\n(heard on {heard})" if heard else "")
-        if await self._post(self.chat, text) is not None:
+        posted = await self._post(self.chat, text)
+        if posted is not None:
             self.forwarded += 1
+            self._remember(posted, m["source"])
 
     async def on_alert(self, a: dict[str, Any]) -> None:
         """An alert from the bell (a watched callsign back on the air, an emergency)."""
         if not self.chat or not ({a.get("kind"), "all"} & self.alert_kinds):
             return
-        if self.first_time("alert", a["id"]) and await self._post(self.chat, f"🔔 {a['text']}") is not None:
+        if not self.first_time("alert", a["id"]):
+            return
+        posted = await self._post(self.chat, f"🔔 {a['text']}")
+        if posted is not None:
             self.alerts_posted += 1
+            self._remember(posted, str(a.get("station") or ""))
+            self.alert_posts.add(int(posted.get("message_id") or 0))
+            if len(self.alert_posts) > REMEMBER:
+                self.alert_posts = set(sorted(self.alert_posts)[-REMEMBER // 2 :])
+
+    def _remember(self, posted: dict[str, Any] | None, call: str) -> None:
+        """Note which station a post in the chat is about."""
+        call = call.upper()
+        if posted is None or not _CALL.match(call) or call == self.ctx.mycall:
+            return
+        self.about[int(posted.get("message_id") or 0)] = call
+        while len(self.about) > REMEMBER:
+            self.about.popitem(last=False)
+
+    def _station_of(self, post: dict[str, Any]) -> str:
+        """The station a post in the chat is about, or ""."""
+        known = self.about.get(int(post.get("message_id") or 0))
+        if known:
+            return known
+        found = _ABOUT.match(post.get("text") or "")
+        call = next((g for g in found.groups() if g), "") if found else ""
+        return call if _CALL.match(call) else ""
 
     async def _report_outcome(self, m: dict[str, Any]) -> None:
         """Tell the chat how a message it asked for ended: acknowledged or not."""
@@ -203,7 +285,7 @@ class TelegramPlugin(Plugin):
             "cancelled": "Stopped before it was acknowledged.",
         }.get(m["status"])
         if outcome:
-            await self._post(chat, outcome, reply_to)
+            self._remember(await self._post(chat, outcome, reply_to), m["addressee"])
 
     # ------------------------------------------------------- Telegram -> APRS
     async def run(self) -> None:
@@ -216,6 +298,11 @@ class TelegramPlugin(Plugin):
                     self.log.info(
                         "Telegram bot @%s is connected%s", self.bot, "" if self.chat else "; no chat set yet"
                     )
+                    if self.chat and self.replies:
+                        # The "/" menu in the chat.  Nothing depends on it.
+                        menu = [{"command": c, "description": d} for c, d in COMMANDS.items()]
+                        with contextlib.suppress(TelegramError):
+                            await self._api("setMyCommands", commands=menu)
                 if self.chat and not self.replies:
                     self.problem = ""
                     return  # only posting: nothing to listen for
@@ -270,37 +357,46 @@ class TelegramPlugin(Plugin):
         if sender.get("is_bot") or not self.replies:
             return
         chat_id, msg_id = chat["id"], int(post["message_id"])
+        private = chat.get("type") == "private"
 
-        async def answer(text: str) -> None:
-            await self._post(chat_id, text, msg_id)
+        async def answer(text: str, about: str = "") -> None:
+            self._remember(await self._post(chat_id, text, msg_id), about)
 
         text = (post.get("text") or "").strip()
         replied = post.get("reply_to_message") or {}
+        about = self._station_of(replied) if replied else ""
         command = _COMMAND.match(text) if text.startswith("/") else None
-        target = ""
-        if command:
-            cmd, rest = command["cmd"], (command["rest"] or "").strip()
-            if cmd in ("start", "help"):
+        cmd = ALIASES.get(command["cmd"], command["cmd"]) if command else ""
+        rest = (command["rest"] or "").strip() if command else ""
+        if cmd in ("start", "help"):
+            await answer(HELP)
+            return
+        if cmd and cmd not in COMMANDS:
+            return  # someone else's command
+        # Without a command, the station is the one the replied-to post is about, or the one
+        # chosen with /to.
+        # A plain reply to an alert is a remark about it, not a message for that station.
+        remark = not cmd and int(replied.get("message_id") or 0) in self.alert_posts
+        target = ("" if remark else about) or (self.current if private else "")
+        if not cmd and not target:
+            if private and not replied:
                 await answer(HELP)
-                return
-            if cmd != "msg":
-                return  # someone else's command
+            return  # chatter in a group, or a reply to something that is not about a station
+        if self.allowed and sender.get("id") not in self.allowed:
+            await answer(
+                "Not sent: you are not on this bridge's list of people who may transmit."
+                if cmd in ("", "msg")
+                else "Not done: you are not on this bridge's list of people who may use it."
+            )
+            return
+        if cmd == "msg":
             target, _, text = rest.partition(" ")
             target = target.upper()
             if not _CALL.match(target) or not text.strip():
                 await answer("Use: /msg CALLSIGN text")
                 return
-        elif replied:
-            header = _HEADER.match(replied.get("text") or "")
-            if header is None:
-                return  # a reply to something that is not one of our posts
-            target = header["src"] or header["to"]
-        else:
-            if chat.get("type") == "private":
-                await answer(HELP)
-            return
-        if self.allowed and sender.get("id") not in self.allowed:
-            await answer("Not sent: you are not on this bridge's list of people who may transmit.")
+        elif cmd:
+            await self._command(cmd, rest, about, private, answer)
             return
         if not text:
             await answer("Not sent: only text can go over APRS.")
@@ -325,5 +421,119 @@ class TelegramPlugin(Plugin):
             self.pending[m["id"]] = (chat_id, msg_id)
         while len(self.pending) > TRACK:
             self.pending.popitem(last=False)
+        self._remember(post, target)  # a reply to your own message carries on with that station
         note = "" if len(sent) == 1 else f" in {len(sent)} messages"
-        await answer(f"📡 To {target}: sending{note}…")
+        await answer(f"📡 To {target}: sending{note}…", target)
+
+    # --------------------------------------------------------------- commands
+    async def _command(
+        self,
+        cmd: str,
+        rest: str,
+        about: str,
+        private: bool,
+        answer: Callable[..., Awaitable[None]],
+    ) -> None:
+        """Everything but /msg.  ``about`` is the station of the post this one replies to."""
+        arg = rest.split()[0].upper() if rest else ""
+        if cmd == "status":
+            await answer(await self._status_text())
+            return
+        if cmd == "to":
+            if not private:
+                await answer(
+                    "/to works only in a private chat with me. Here, reply to a message or use /msg."
+                )
+            elif arg in ("OFF", "NONE", "STOP"):
+                self.current = ""
+                await answer("Plain messages no longer go anywhere.")
+            elif not (arg or about):
+                await answer(
+                    f"What you type here goes to {self.current}. /to off stops that."
+                    if self.current
+                    else "Use: /to CALLSIGN, then just type. /to off stops."
+                )
+            elif not _CALL.match(arg or about):
+                await answer("Use: /to CALLSIGN")
+            else:
+                self.current = arg or about
+                await answer(
+                    f"What you type here now goes to {self.current} over APRS. /to off stops that.",
+                    self.current,
+                )
+            return
+        call = arg or about
+        if not call or not _PATTERN.match(call):
+            await answer(
+                f"Use: /{cmd} CALLSIGN" + ("" if cmd == "who" else f", or reply /{cmd} to its message")
+            )
+            return
+        if cmd == "who":
+            await answer(await self._who_text(call), call)
+            return
+        if call == self.ctx.mycall:
+            await answer("That is this station.")
+            return
+        try:
+            await self.ctx.set_quiet(call, {"mute": "mute", "block": "block"}.get(cmd, "none"))
+        except ValueError:
+            await answer(f"Not done: {call} is not a callsign the lists accept.")
+            return
+        if cmd == "mute":
+            await answer(
+                f"🔇 {call} is muted: its messages are still acknowledged and kept, but no longer "
+                f"posted here. /unmute {call} undoes it."
+            )
+        elif cmd == "block":
+            await answer(
+                f"🚫 {call} is blocked: its messages are ignored and not acknowledged. "
+                f"/unmute {call} undoes it."
+            )
+        elif self.ctx.is_muted(call):
+            await answer(f"{call} is off the lists, but a wildcard rule in Settings still covers it.")
+        else:
+            await answer(f"{call} is no longer muted or blocked.")
+
+    async def _status_text(self) -> str:
+        station = self.ctx.station
+        st = station.status()
+        switch = "on" if st["tx_enabled"] else "paused" if st["tx_paused"] else "off (no callsign set)"
+        lines = [f"{st['mycall']}: transmit {switch}"]
+        for t in st["tncs"]:
+            if t["enabled"]:
+                lines.append(f"{t['name']}: {'connected' if t['connected'] else 'NOT connected'}")
+        async with station.sm() as s:
+            unread = select(func.count()).where(Message.direction == "in", Message.read.is_(False))
+            lines.append(f"Unread messages: {(await s.execute(unread)).scalar_one()}")
+        for label, patterns in (("Muted", station.cfg.mute_calls), ("Blocked", station.cfg.block_calls)):
+            if patterns:
+                lines.append(f"{label}: {', '.join(patterns.splitlines())}")
+        if self.current:
+            lines.append(f"Plain messages here go to {self.current}")
+        return "\n".join(lines)
+
+    async def _who_text(self, call: str) -> str:
+        # "W1AW" also finds W1AW-9 and the like.
+        patterns = [call] if "-" in call or "*" in call else [call, f"{call}-*"]
+        found = await self.ctx.find_stations(*patterns)
+        if not found:
+            return f"{call} has not been heard, or not for a long while."
+        found.sort(key=lambda st: st["last_heard"], reverse=True)
+        cfg = self.ctx.station.cfg
+        lines = []
+        for st in found[:5]:
+            when = datetime.fromisoformat(st["last_heard"])
+            line = f"{st['name']}: heard {ago(when if when.tzinfo else when.replace(tzinfo=UTC))}"
+            on = self.ctx.connection_names(",".join(st.get("heard_on") or {}))
+            line += f" on {on}" if on else ""
+            if st.get("lat") is not None and st.get("lon") is not None:
+                line += f", at {st['lat']:.3f}, {st['lon']:.3f}"
+                if cfg.beacon_lat is not None and cfg.beacon_lon is not None:
+                    km = haversine_km(cfg.beacon_lat, cfg.beacon_lon, st["lat"], st["lon"])
+                    line += f" ({km * 0.621371:.0f} mi from you)"
+            if st.get("comment"):
+                line += f"\n   {st['comment'][:80]}"
+            lines.append(line)
+        if len(found) > 5:
+            lines.append(f"… and {len(found) - 5} more")
+        return "\n".join(lines)

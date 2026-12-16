@@ -162,6 +162,11 @@ class StationConfig(BaseModel):
     # Alerts. Watch list: one callsign pattern per line (* wildcard).
     watch_calls: str = Field(default="", max_length=2000)
     alert_range_km: int = Field(default=0, ge=0, le=500, description="0 = off")
+    # Senders to keep quiet, one callsign pattern per line (* wildcard).  Muted: their messages
+    # are acknowledged and kept, but raise no notification.  Blocked: their messages, queries
+    # and bulletins are ignored, with no acknowledgement and no reply.
+    mute_calls: str = Field(default="", max_length=2000)
+    block_calls: str = Field(default="", max_length=2000)
     alert_emergency: bool = True
 
     # Messages: canned replies (one per line), group names we listen to, away auto-reply.
@@ -214,7 +219,7 @@ class StationConfig(BaseModel):
                 raise ValueError(f"bulletin group {g!r} must be 1-5 letters or digits")
         return ",".join(dict.fromkeys(groups))
 
-    @field_validator("hide_patterns", "watch_calls")
+    @field_validator("hide_patterns", "watch_calls", "mute_calls", "block_calls")
     @classmethod
     def _patterns(cls, v: str) -> str:
         pats = [p.strip().upper() for p in v.replace(",", "\n").splitlines() if p.strip()]

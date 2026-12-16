@@ -220,7 +220,7 @@ const pathLabel = (p) => (p == null ? "default path" : p === "" ? "direct" : p);
 const isPhone = () => window.matchMedia("(max-width: 760px)").matches;
 
 // ---------------------------------------------------------------- plugins
-// Settings → Plugins: what was found, what is running, and what each one says about itself.
+// The Plugins page: what was found, what is running, and what each one says about itself.
 let pluginsTimer = null;
 const PLUGIN_STATE = {
   running: '<span class="pill ok">running</span>',
@@ -265,7 +265,7 @@ function showView(name) {
   if (name === "packets") renderPackets();
   if (name === "settings" && !cfgDirty()) loadConfig();
   clearInterval(pluginsTimer);
-  if (name === "settings") { loadPlugins(); pluginsTimer = setInterval(loadPlugins, 15000); }
+  if (name === "plugins") { loadPlugins(); pluginsTimer = setInterval(loadPlugins, 15000); }
   clearInterval(statsTimer);
   if (name === "stats") { loadStats(); statsTimer = setInterval(loadStats, 30000); }
   clearInterval(wxTimer);
@@ -659,6 +659,36 @@ function upsertStation(st) {
 }
 
 // --------------------------------------------------------------- messages
+// Muted and blocked callsigns (Settings): wildcard patterns, as the server matches them.
+function callMatcher(patterns) {
+  const pats = (patterns || "").split("\n").filter(Boolean)
+    .map((p) => new RegExp("^" + p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$", "i"));
+  return (call) => !!call && call.toUpperCase() !== state.cfg?.mycall && pats.some((re) => re.test(call));
+}
+const isBlocked = (call) => callMatcher(state.cfg?.block_calls)(call);
+const isMuted = (call) => isBlocked(call) || callMatcher(state.cfg?.mute_calls)(call);
+const isUnread = (m) => m.direction === "in" && !m.read && !isMuted(m.source);
+
+// Add a callsign to the mute or block list, or take it off both.
+async function setQuiet(call, how) {
+  if (!state.cfg) return;
+  call = call.toUpperCase();
+  const lines = (key) => (state.cfg[key] || "").split("\n").filter((p) => p && p !== call);
+  const mute = lines("mute_calls"), block = lines("block_calls");
+  if (how === "mute") mute.push(call);
+  if (how === "block") block.push(call);
+  try {
+    state.cfg = await api("/api/config", { method: "PUT", body: { ...state.cfg, mute_calls: mute.join("\n"), block_calls: block.join("\n") } });
+    if (!cfgDirty()) fillCfgForm(state.cfg);
+    cfgChanged();
+    renderConversations();
+    const still = isBlocked(call) ? "blocked" : isMuted(call) ? "muted" : "";
+    toast(how === "mute" ? `Muted ${call}: no more notifications from them.`
+      : how === "block" ? `Blocked ${call}: their messages are now ignored.`
+      : still ? `${call} is still ${still} by a wildcard rule in Settings.` : `${call} is no longer muted or blocked.`);
+  } catch (err) { toast(err.message, true); }
+}
+
 function conversations() {
   const showOvh = $("#show-overheard").checked;
   const convos = new Map();
@@ -670,13 +700,15 @@ function conversations() {
     const key = m.direction === "ovh" ? `${m.source}>${m.addressee}` : m.peer;
     const c = convos.get(key) || { key, peer: m.direction === "ovh" ? null : m.peer, ovh: m.direction === "ovh", msgs: [], unread: 0 };
     c.msgs.push(m);
-    if (m.direction === "in" && !m.read) c.unread++;
+    if (isUnread(m)) c.unread++;
     convos.set(key, c);
   }
+  for (const c of convos.values()) c.quiet = !c.peer ? "" : isBlocked(c.peer) ? "blocked" : isMuted(c.peer) ? "muted" : "";
   if (state.activePeer && !convos.has(state.activePeer)) {
     convos.set(state.activePeer, { key: state.activePeer, peer: state.activePeer, msgs: [], unread: 0 });
   }
   return [...convos.values()].sort((a, b) => {
+    if (!a.quiet !== !b.quiet) return a.quiet ? 1 : -1; // muted and blocked sink to the bottom
     const ta = a.msgs.length ? new Date(a.msgs.at(-1).ts) : Date.now();
     const tb = b.msgs.length ? new Date(b.msgs.at(-1).ts) : Date.now();
     return tb - ta;
@@ -687,15 +719,15 @@ function renderConversations() {
   const list = conversations();
   $("#convo-list").innerHTML = list.length ? list.map((c) => {
     const last = c.msgs.at(-1);
-    return `<li data-key="${esc(c.key)}" class="${c.key === state.activePeer ? "sel" : ""}">
+    return `<li data-key="${esc(c.key)}" class="${c.key === state.activePeer ? "sel" : ""}${c.quiet ? " quiet" : ""}">
       <div class="grow">
-        <div class="name">${esc(c.key)}${c.ovh ? ' <span class="pill">overheard</span>' : ""}</div>
+        <div class="name">${esc(c.key)}${c.ovh ? ' <span class="pill">overheard</span>' : ""}${c.quiet ? ` <span class="pill">${c.quiet}</span>` : ""}</div>
         <div class="meta">${last ? (last.direction === "out" ? "You: " : "") + esc(last.text) : "New conversation"}</div>
       </div>
       ${c.unread ? `<span class="unread">${c.unread}</span>` : last ? `<span class="age small muted">${ago(last.ts)}</span>` : ""}
     </li>`;
   }).join("") : '<li class="muted" style="cursor:default">No messages yet</li>';
-  const unread = [...state.messages.values()].filter((m) => m.direction === "in" && !m.read).length;
+  const unread = [...state.messages.values()].filter(isUnread).length;
   $("#unread-badge").hidden = !unread;
   $("#unread-badge").textContent = unread;
   renderThread();
@@ -755,6 +787,13 @@ function renderThread() {
   const st = state.stations.get(key);
   const isGroup = msgGroups().includes(key);
   head.innerHTML = `<button type="button" class="link back-btn" data-back>‹ Back</button>${st ? symbolHtml(st.symbol_table, st.symbol_code) : ""} ${esc(key)} ${isGroup ? '<span class="pill">group · no acks</span>' : ""} ${st ? `<span class="muted small">heard ${ago(st.last_heard)} ago</span>` : ""}`;
+  if (!isOvh && !isGroup && key !== state.cfg?.mycall) {
+    const quiet = isBlocked(key) ? "blocked" : isMuted(key) ? "muted" : "";
+    head.insertAdjacentHTML("beforeend", `<span class="quiet-ctl">${quiet ? `<span class="pill">${quiet}</span>` : ""}
+      ${quiet ? `<button type="button" class="link small" data-quiet="none" title="Take ${esc(key)} off the muted and blocked lists">Un${quiet === "blocked" ? "block" : "mute"}</button>` : ""}
+      ${quiet !== "muted" && quiet !== "blocked" ? `<button type="button" class="link small" data-quiet="mute" title="Keep their messages, but without notifications or an unread count">Mute</button>` : ""}
+      ${quiet !== "blocked" ? `<button type="button" class="link small" data-quiet="block" title="Ignore their messages: nothing is acknowledged, answered or kept">Block</button>` : ""}</span>`);
+  }
   compose.hidden = !!isOvh;
   const canned = (state.cfg?.canned_replies || "").split("\n").filter(Boolean);
   renderServiceBar(key, !!isOvh);
@@ -796,6 +835,8 @@ $("#thread").addEventListener("click", async (e) => {
 });
 
 $("#thread-head").addEventListener("click", (e) => {
+  const quiet = e.target.closest("[data-quiet]");
+  if (quiet && state.activePeer) { setQuiet(state.activePeer, quiet.dataset.quiet); return; }
   if (e.target.closest("[data-back]")) $("#view-messages").classList.remove("show-thread");
   const other = e.target.closest("[data-open]");
   if (other) { const typed = $("#compose-text").value; openConversation(other.dataset.open); $("#compose-text").value = typed; updateComposeCounter(); }
@@ -1007,7 +1048,7 @@ async function sendMessage(to, text, path = null, txOn = null) {
 function upsertMessage(m) {
   const isNew = !state.messages.has(m.id);
   state.messages.set(m.id, m);
-  if (isNew && m.direction === "in") {
+  if (isNew && m.direction === "in" && !isMuted(m.source)) {
     if (state.view === "messages" && state.activePeer === m.peer && document.hasFocus()) {
       m.read = true; markReadRemote(m.peer);
     } else {
@@ -1649,6 +1690,8 @@ const cfgFields = {
   answer_queries: ["#cfg-queries", null],
   hide_patterns: ["#cfg-hide", (v) => v.trim()],
   watch_calls: ["#cfg-watch", (v) => v.trim()],
+  mute_calls: ["#cfg-mute", (v) => v.trim()],
+  block_calls: ["#cfg-block", (v) => v.trim()],
   alert_range_km: ["#cfg-alert-range", Number],
   alert_emergency: ["#cfg-alert-emerg", null],
   canned_replies: ["#cfg-canned", (v) => v.trim()],

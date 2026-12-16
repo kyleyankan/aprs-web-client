@@ -301,6 +301,43 @@ class AprsStation:
     def tx_configured(self) -> bool:
         return self.cfg.tx_configured
 
+    def is_blocked(self, call: str) -> bool:
+        """Is this sender on the block list?  (This station itself never is.)"""
+        c = self.cfg
+        return bool(c.block_calls) and call.upper() != self.mycall and c.matches(c.block_calls, call)
+
+    def is_muted(self, call: str) -> bool:
+        """Is this sender kept quiet: muted, or blocked outright?"""
+        c = self.cfg
+        return self.is_blocked(call) or (
+            bool(c.mute_calls) and call.upper() != self.mycall and c.matches(c.mute_calls, call)
+        )
+
+    async def set_quiet(self, call: str, how: str) -> StationConfig:
+        """Put a callsign or pattern on the mute list ("mute") or the block list ("block"), or
+        take it off both ("none").  Raises ValueError for a pattern the lists don't accept."""
+        call = call.strip().upper()
+        mute = [p for p in self.cfg.mute_calls.splitlines() if p and p != call]
+        block = [p for p in self.cfg.block_calls.splitlines() if p and p != call]
+        if how == "mute":
+            mute.append(call)
+        elif how == "block":
+            block.append(call)
+        changed = {"mute_calls": "\n".join(mute), "block_calls": "\n".join(block)}
+        return await self.update_config(StationConfig.model_validate({**self.cfg.model_dump(), **changed}))
+
+    async def _quieten(self) -> None:
+        """Mark what muted and blocked senders already sent as read: no badge is left behind."""
+        async with self.sm() as s:
+            unread = select(Message).where(Message.direction == "in", Message.read.is_(False))
+            changed = [m for m in (await s.execute(unread)).scalars() if self.is_muted(m.source)]
+            for m in changed:
+                m.read = True
+            await s.commit()
+            events = [dump(schemas.MessageOut, m) for m in changed]
+        for data in events:
+            await self.hub.broadcast("message", data)
+
     async def update_config(self, new: StationConfig) -> StationConfig:
         """Save new settings and apply them live (reconnecting the TNC if needed)."""
         async with self._config_lock:
@@ -339,6 +376,8 @@ class AprsStation:
                 new.status_text,
             ) or self._next_status is None:
                 self._next_status = utcnow()
+        if (old.mute_calls, old.block_calls) != (new.mute_calls, new.block_calls):
+            await self._quieten()
         await self.hub.broadcast("status", self.status())
         # Send a due beacon before returning so the response (and the page) is current.
         await self.tick()
@@ -738,7 +777,8 @@ class AprsStation:
         elif pkt.type == "telemetry-def" and pkt.telemetry and pkt.addressee:
             await self._store_telemetry_def(s, pkt.addressee.upper()[:16], pkt.telemetry)
         elif pkt.type == "query" and pkt.text:
-            queries.append((pkt.source, pkt.text, False))
+            if not self.is_blocked(pkt.source):
+                queries.append((pkt.source, pkt.text, False))
         elif pkt.type == "status" and pkt.status is not None:
             st = await self._upsert_station(s, pkt.source, "station", pkt.source, now)
             st.status = pkt.status[:255]
@@ -776,9 +816,14 @@ class AprsStation:
         found: list[tuple[str, str, float]] = []  # kind, text, cooldown seconds
         if pkt.extra.get("mice_status") == "Emergency" and c.alert_emergency:
             found.append(("emergency", f"{st.name} is reporting an EMERGENCY (Mic-E)", 600))
-        if c.watch_calls and c.matches(c.watch_calls, st.name, pkt.source):
+        quiet = self.is_muted(st.name) or self.is_blocked(st.name) or self.is_blocked(pkt.source)
+        if quiet:
+            pass  # a muted or blocked station raises nothing but an emergency
+        elif c.watch_calls and c.matches(c.watch_calls, st.name, pkt.source):
             found.append(("watch", f"{st.name} heard (on your watch list)", 1800))
-        if c.alert_range_km and st.lat is not None and st.lon is not None and c.beacon_lat is not None:
+        in_view = st.lat is not None and st.lon is not None and c.beacon_lat is not None
+        if not quiet and c.alert_range_km and in_view:
+            assert st.lat is not None and st.lon is not None and c.beacon_lat is not None
             assert c.beacon_lon is not None
             km = haversine_km(c.beacon_lat, c.beacon_lon, st.lat, st.lon)
             if km <= c.alert_range_km and not c.matches(c.hide_patterns, st.name, st.source):
@@ -867,6 +912,9 @@ class AprsStation:
         via: str,
     ) -> None:
         assert pkt.addressee is not None and pkt.text is not None
+        if self.is_blocked(pkt.source):
+            return  # no ack, no reply, nothing kept
+        muted = self.is_muted(pkt.source)
         to_me = pkt.addressee.upper() == self.mycall
         # Group messages (CQ, QST, ...) are for everyone listening: shown as
         # incoming in a conversation named after the group, never acked.
@@ -894,6 +942,7 @@ class AprsStation:
             to_me
             and self.cfg.away_enabled
             and self.cfg.away_text
+            and not muted
             and not pkt.text.startswith(("?", "AA:"))  # never answer queries or other auto-replies
             and self._query_allowed((pkt.source, "away"), 3600)
         ):
@@ -908,7 +957,7 @@ class AprsStation:
             msgno=pkt.msgno,
             status="received",
             tries=0,
-            read=not (to_me or to_group),
+            read=muted or not (to_me or to_group),
             via=via,
         )
         s.add(msg)
@@ -945,6 +994,8 @@ class AprsStation:
         via: str,
     ) -> None:
         assert pkt.bulletin_id is not None and pkt.text is not None
+        if self.is_blocked(pkt.source):
+            return
         group = (pkt.bulletin_group or "")[:5]
         res = await s.execute(
             select(Bulletin).where(

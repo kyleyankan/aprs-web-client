@@ -146,7 +146,7 @@ async def test_msg_command_and_no_ack(start: Start) -> None:
         b.fake.say(CHAT, "/msg nobody")
         assert (await b.until_posted(3))[2]["text"] == "Use: /msg CALLSIGN text"
         b.fake.say(CHAT, "/help")
-        assert "Reply to a message" in (await b.until_posted(4))[3]["text"]
+        assert "Reply to anything here about a station" in (await b.until_posted(4))[3]["text"]
 
 
 async def test_what_is_never_transmitted(start: Start) -> None:
@@ -264,6 +264,10 @@ async def test_alerts_are_posted_too(start: Start) -> None:
         b.fake.say(CHAT, "nice", reply_to=post["message_id"])  # a reply to an alert sends nothing
         await b.nothing_transmitted()
         assert len(b.fake.sent) == 1
+        # A command as a reply to it knows which station the alert was about.
+        b.fake.say(CHAT, "/who", reply_to=post["message_id"])
+        who = (await b.until_posted(2))[1]["text"]
+        assert who.startswith("W1AW-11: heard just now on TNC, at 40.123, -75.432") and "Balloon" in who
 
 
 async def test_alerts_can_be_left_out_or_all_be_posted(start: Start) -> None:
@@ -281,3 +285,133 @@ async def test_alerts_can_be_left_out_or_all_be_posted(start: Start) -> None:
         assert (await b.client.put("/api/config", json=cfg)).status_code == 200
         await b.stub.send("W3XYZ", "!4007.40N/07525.93W-Hello")
         assert (await b.until_posted(1))[0]["text"] == "🔔 W3XYZ heard (on your watch list)"
+
+
+async def test_muted_callsigns_are_not_posted(start: Start) -> None:
+    async with start() as b:
+        cfg = (await b.client.get("/api/config")).json() | {"mute_calls": "W1AW*"}
+        assert (await b.client.put("/api/config", json=cfg)).status_code == 200
+        await b.stub.send("W1AW-7", ":N0TEST-5 :ping{11")
+        await b.stub.send("W3OK", ":N0TEST-5 :Hello{12")
+        posts = await b.until_posted(1)
+        await asyncio.sleep(0.3)
+        assert [p["text"].splitlines()[0] for p in b.fake.sent] == ["✉️ W3OK → N0TEST-5"], posts
+
+
+async def test_a_reply_to_anything_about_a_station_reaches_it(start: Start) -> None:
+    fake = FakeTelegram(TOKEN, max_wait=0.2)
+    async with start(fake) as b:
+        await b.stub.send("W1AW-7", ":N0TEST-5 :Hello{1")
+        assert (await b.stub.next_tx()).type == "ack"
+        post = (await b.until_posted(1))[0]
+        mine = b.fake.say(CHAT, "First", reply_to=post["message_id"])
+        first = await b.stub.next_tx()
+        assert (first.addressee, first.text) == ("W1AW-7", "First")
+        await b.until_posted(2)
+        # A reply to my own earlier message carries on with the same station...
+        b.fake.say(CHAT, "Second", reply_to=mine)
+        second = await b.stub.next_tx()
+        assert (second.addressee, second.text) == ("W1AW-7", "Second")
+        # ...and so does a reply to the note that it was acknowledged.
+        await b.stub.send("W1AW-7", aprs.encode_ack("N0TEST-5", first.msgno or ""))
+
+        async def noted() -> bool:
+            return any(m["text"] == "✓ W1AW-7 acknowledged it." for m in b.fake.sent)
+
+        await eventually(noted)
+        note = next(m for m in b.fake.sent if m["text"].startswith("✓"))
+        b.fake.say(CHAT, "Third", reply_to=note["message_id"])
+        third = await b.stub.next_tx()
+        assert (third.addressee, third.text) == ("W1AW-7", "Third")
+        await b.stub.send("W1AW-7", aprs.encode_ack("N0TEST-5", second.msgno or ""))
+        await b.stub.send("W1AW-7", aprs.encode_ack("N0TEST-5", third.msgno or ""))
+
+        async def all_acknowledged() -> bool:
+            return sum(m["text"].startswith("✓") for m in b.fake.sent) == 3
+
+        await eventually(all_acknowledged)  # nothing is left to retry after the restart
+        posts = {m["text"].split()[0]: m["message_id"] for m in b.fake.sent}
+
+    # After a restart the bridge remembers nothing, and reads the station off the post itself.
+    async with start(fake) as b:
+        for text, key in (("From the message", "✉️"), ("From my note", "📡"), ("From the ack", "✓")):
+            b.fake.say(CHAT, text, reply_to=posts[key])
+            tx = await b.stub.next_tx()
+            assert (tx.addressee, tx.text) == ("W1AW-7", text)
+        b.fake.say(CHAT, "to the help text", reply_to=999)  # not about any station
+        await b.nothing_transmitted()
+
+
+async def test_commands(start: Start) -> None:
+    async with start(TELEGRAM_ALLOWED_USERS="7") as b:
+
+        async def menu() -> bool:
+            return bool(b.fake.commands)
+
+        await eventually(menu)
+        assert [c["command"] for c in b.fake.commands] == [
+            "msg", "to", "who", "status", "mute", "block", "unmute", "help"
+        ]  # fmt: skip
+
+        async def reply_to(text: str, **how: Any) -> str:
+            before = len(b.fake.sent)
+            b.fake.say(CHAT, text, **how)
+            return str((await b.until_posted(before + 1))[before]["text"])
+
+        await b.stub.send("W1AW-7", "!4007.40N/07525.93W-Portable")
+        await b.stub.send("W1AW-7", ":N0TEST-5 :ping{1")
+        assert (await b.stub.next_tx()).type == "ack"
+        post = (await b.until_posted(1))[0]["message_id"]
+
+        status = await reply_to("/status")
+        assert status.splitlines()[:3] == ["N0TEST-5: transmit on", "TNC: connected", "Unread messages: 1"]
+        assert await reply_to("/who w1aw") == "W1AW-7: heard just now on TNC, at 40.123, -75.432\n   Portable"
+        assert await reply_to("/heard k9nope") == "K9NOPE has not been heard, or not for a long while."
+
+        # Someone not on the list may not change anything or look anything up.
+        assert (await reply_to("/mute", reply_to=post, user_id=8)).startswith("Not done: you are not on")
+        assert (await b.client.get("/api/config")).json()["mute_calls"] == ""
+
+        # /mute as a reply to the station's message: later ones are acked but not posted.
+        assert (await reply_to("/mute", reply_to=post)).startswith("🔇 W1AW-7 is muted")
+        assert (await b.client.get("/api/config")).json()["mute_calls"] == "W1AW-7"
+        await b.stub.send("W1AW-7", ":N0TEST-5 :ping{2")
+        assert (await b.stub.next_tx()).type == "ack"
+        assert "Muted: W1AW-7" in await reply_to("/status")
+        assert await reply_to("/unmute w1aw-7") == "W1AW-7 is no longer muted or blocked."
+        assert (await reply_to("/block k9bad*")).startswith("🚫 K9BAD* is blocked")
+        cfg = (await b.client.get("/api/config")).json()
+        assert (cfg["mute_calls"], cfg["block_calls"]) == ("", "K9BAD*")
+        assert "wildcard rule" in await reply_to("/unblock k9bad-7")
+        assert await reply_to("/unmute K9BAD*") == "K9BAD* is no longer muted or blocked."
+        assert await reply_to("/mute") == "Use: /mute CALLSIGN, or reply /mute to its message"
+        assert await reply_to("/block n0test-5") == "That is this station."
+        assert all("ping" not in m["text"] or m["message_id"] == post for m in b.fake.sent)
+        await b.nothing_transmitted()
+
+
+async def test_to_sends_plain_messages_in_a_private_chat(start: Start) -> None:
+    async with start() as b:
+
+        async def reply_to(text: str, **how: Any) -> str:
+            before = len(b.fake.sent)
+            b.fake.say(CHAT, text, **how)
+            return str((await b.until_posted(before + 1))[before]["text"])
+
+        assert (await reply_to("/to w1aw-7")).startswith("/to works only in a private chat")
+        b.fake.say(CHAT, "hello group")
+        await b.nothing_transmitted()
+
+        private = {"chat_type": "private"}
+        assert (await reply_to("/to", **private)).startswith("Use: /to CALLSIGN")
+        said = await reply_to("/to w1aw-7", **private)
+        assert said == "What you type here now goes to W1AW-7 over APRS. /to off stops that."
+        assert (await b.plugin())["status"]["Plain messages go to"] == "W1AW-7"
+        assert await reply_to("On my way", **private) == "📡 To W1AW-7: sending…"
+        tx = await b.stub.next_tx()
+        assert (tx.addressee, tx.text) == ("W1AW-7", "On my way")
+        await b.stub.send("W1AW-7", aprs.encode_ack("N0TEST-5", tx.msgno or ""))
+        assert (await reply_to("/to", **private)).startswith("What you type here goes to W1AW-7.")
+        assert await reply_to("/to off", **private) == "Plain messages no longer go anywhere."
+        assert "Reply to anything here" in await reply_to("Anyone there?", **private)
+        await b.nothing_transmitted()

@@ -86,6 +86,22 @@ Position, symbol, comment, interval (5 minutes to 24 hours) and path. Optional e
 Alerts show under the bell in the header and as browser notifications if you allow them.
 A radio going quiet, and nobody repeating you, are reported the same way without any setting.
 
+### Muted and blocked callsigns
+
+Two lists of callsigns or patterns (`N0CALL-7`, `N0CALL-*`), one per line, for a sender you would
+rather not hear from. Both can also be set with the **Mute** and **Block** buttons at the top of a
+conversation.
+
+- **Muted:** their messages are acknowledged and kept, but arrive already read: no notification,
+  no unread count, no post to Telegram, no away reply, and no watch-list or distance alert. Their
+  conversation is dimmed and sinks to the bottom of the list.
+- **Blocked:** their messages, queries and bulletins are ignored. Nothing is acknowledged,
+  answered or kept, so this station transmits nothing on their account. Their own radio will retry
+  each message a few times before it gives up. What they sent before the block stays in the list.
+
+Neither changes what you can send, hides the station from the map (see Map clutter for that), or
+stops an emergency alert.
+
 ### Units
 
 Miles or kilometres for every distance in the app, together with °F or °C, mph or km/h and inches
