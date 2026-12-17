@@ -175,6 +175,7 @@ Copy `.env.example` to `.env`. Never commit `.env`; it holds your database passw
 | `DIGIWATCH_...` | | The digipeater watch's settings: see [Plugins](plugins.md#digipeater-watch). |
 | `COVERAGE_...` | | The noise and coverage watch's settings: see [Plugins](plugins.md#noise-and-coverage-watch). |
 | `DIGEST_...` | | The daily digest's settings: see [Plugins](plugins.md#daily-digest). |
+| `UNUSUAL_...` | | The unusual-packet alerts' settings: see [Plugins](plugins.md#unusual-packets). |
 
 ### Containers
 

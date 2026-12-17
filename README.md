@@ -101,7 +101,7 @@ a real TNC on the same port.
 | [Configuration](docs/configuration.md) | `.env` settings, the Settings page, connections, APRS-IS |
 | [Offline maps](docs/offline-maps.md) | Saving map tiles, sources, your own tiles |
 | [Running it on a server](docs/server-deployment.md) | Data folders, updating, backups, keeping it private |
-| [Plugins](docs/plugins.md) | Add-ons: the Telegram bridge that posts your messages in a chat and sends replies back over APRS, alerts when a balloon you follow is heard again, when a digipeater goes silent or a radio hears less than usual, a daily digest, and how to write your own |
+| [Plugins](docs/plugins.md) | Add-ons: the Telegram bridge that posts your messages in a chat and sends replies back over APRS, alerts when a balloon you follow is heard again, when a digipeater goes silent, a radio hears less than usual or a station sends something out of the ordinary, a daily digest, and how to write your own |
 | [API](docs/api.md) | The read-only API for other programs: stations, objects, messages, bulletins, packets, and the heat map as a picture |
 | [Metrics](docs/metrics.md) | The `/metrics` page for Prometheus and Grafana: what it holds, how to scrape it, a ready-made dashboard, queries and alerts |
 | [API handoff](docs/api-handoff.md) | A briefing for whoever builds the next tool on that API: sample answers, recipes, pitfalls |

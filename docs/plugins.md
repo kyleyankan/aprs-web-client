@@ -1,6 +1,6 @@
 # Plugins
 
-A plugin is an add-on that reacts to what the station hears and can send messages. Five ship with
+A plugin is an add-on that reacts to what the station hears and can send messages. Six ship with
 the app, and you can [write your own](#writing-a-plugin):
 
 | Plugin | `PLUGINS=` | What it does |
@@ -10,6 +10,7 @@ the app, and you can [write your own](#writing-a-plugin):
 | [Digipeater watch](#digipeater-watch) | `digiwatch` | A digipeater your radios rely on has gone silent. |
 | [Noise and coverage watch](#noise-and-coverage-watch) | `coverage` | A radio hears clearly less than is usual for the time of day. |
 | [Daily digest](#daily-digest) | `digest` | A summary of the last 24 hours, once a day. |
+| [Unusual packets](#unusual-packets) | `unusual` | A station sends something out of the ordinary: an odd path, a balloon, a record distance. |
 
 Plugins are off until you switch them on.
 
@@ -38,7 +39,7 @@ Every plugin is marked there with what it needs of the internet:
 |---|---|---|
 | 🌐 needs internet | Does nothing without a connection. A line says what it uses it for. | Telegram bridge |
 | 🌐 uses internet | Does more with a connection, and still works without one. | Comeback alerts |
-| 📻 no internet needed | Works on a station that has no internet at all. | Digipeater watch, Noise and coverage watch, Daily digest |
+| 📻 no internet needed | Works on a station that has no internet at all. | Digipeater watch, Noise and coverage watch, Daily digest, Unusual packets |
 | ❔ internet use not stated | The plugin does not say, so the app does not start it. | |
 
 The daily digest itself needs no internet; reading it in Telegram goes through the Telegram
@@ -95,7 +96,7 @@ The page then shows the bot's name, the chat, and counts of what has gone each w
 | `TELEGRAM_CHAT_ID` | none | Where to post: the chat's id, or `@channelname` for a public channel. Without it nothing is posted or transmitted; the plugin only lists the chats that write to the bot. |
 | `TELEGRAM_REPLIES` | `true` | `false` makes the bridge one-way: it posts, and never transmits. |
 | `TELEGRAM_ALLOWED_USERS` | anyone in the chat | Telegram user ids allowed to transmit, separated by commas. |
-| `TELEGRAM_ALERTS` | `plugins` | Which of the bell's alerts are posted too, separated by commas. `plugins` posts every alert a plugin raises (`comeback`, `digiwatch`, `coverage`, `digest`, your own). You can name kinds instead: those, or the app's own `emergency`, `watch`, `range`, `quiet`, `unheard`. `all` posts every one, `none` posts none. |
+| `TELEGRAM_ALERTS` | `plugins` | Which of the bell's alerts are posted too, separated by commas. `plugins` posts every alert a plugin raises (`comeback`, `digiwatch`, `coverage`, `digest`, `unusual`, your own). You can name kinds instead: those, or the app's own `emergency`, `watch`, `range`, `quiet`, `unheard`. `all` posts every one, `none` posts none. |
 | `TELEGRAM_API_URL` | `https://api.telegram.org` | Another Bot API server, if you run your own. |
 
 ### Using it
@@ -324,6 +325,60 @@ PLUGINS=digest,telegram
 | `DIGEST_AT` | `08:00` | When to send it, as `HH:MM`. |
 | `DIGEST_TZ` | the `TZ` variable, else UTC | The time zone `DIGEST_AT` is in, such as `America/New_York`. |
 | `DIGEST_UNITS` | miles | `km` for distances in km. |
+
+## Unusual packets
+
+Tells you when a station sends something out of the ordinary. Most of what a radio hears is the
+same few hundred stations doing the same thing every few minutes; this plugin picks out the
+packet that is not like the others.
+
+```
+PLUGINS=unusual
+```
+
+**What counts as unusual:**
+
+| Check | What sets it off | The alert reads |
+|---|---|---|
+| `flying` | A station above 10,000 ft or faster than 150 mph. | "W1AW-11 is at 45,000 ft and moving at 35 mph: a balloon or an aircraft" |
+| `far` | A radio hears a station directly, with no digipeater, from at least 50 miles and at least a tenth farther than any other station in the last 7 days. | "W1AW was heard directly from 88 mi away, farther than any other station in the last 7 days (W3XYZ at 79 mi)" |
+| `path` | A path asking for 3 hops or more, one that is not valid or went out of use long ago (`RELAY`, `WIDE`, `TRACE`), or a packet repeated 5 times or more on its way to you. | "W1AW asks for 7 hops (WIDE7-7); 2 is the usual limit" |
+| `jump` | Two positions within half an hour that are 50 miles or more apart and would take over 600 mph. | "W1AW-9 jumped 138 mi in 10 min: a bad position, or two stations using one callsign" |
+| `type` | A kind of packet rarely sent: raw GPS or weather-station data, a query to every station, experimental data, or (twice in a day) text that is no APRS packet at all. | "W1AW sends text that is not an APRS packet of any kind: …" |
+| `broken` | Three packets from one station in a day that cannot be read. | "W1AW keeps sending packets that cannot be read (invalid uncompressed position): …" |
+| `busy` | 20 packets from one station within ten minutes, heard on a radio. | "W1AW sent 20 packets in 10 min" |
+
+**What keeps it quiet:**
+
+- **It is news once.** A station that sends the same odd thing every half hour is announced the
+  first time, and again only after it has stopped for 7 days.
+- **It learns your station first.** At start it reads the packet log of the last 7 days, so
+  what stations around you already do is not announced when you switch the plugin on or restart
+  the app. The **Plugins** page shows how many packets it learned from.
+- **One damaged packet is nothing.** Packets get damaged on the air every day, so a packet that
+  cannot be read counts only when the same station keeps sending them, and a callsign that is
+  itself damaged is ignored.
+- **Never more than 6 alerts an hour.** What is over that is counted on the **Plugins** page and
+  not announced.
+- A position of 0°, 0° (a GPS with no fix) is common and is not announced.
+- Muted and blocked callsigns raise no alert. Your own packets are never looked at.
+
+It looks at what your radios hear. `UNUSUAL_APRSIS=true` adds everything that arrives from
+APRS-IS, which is far more traffic and several times the alerts; the `far` and `busy` checks
+stay with the radios either way. The `far` check needs your own position (Settings → My beacon).
+
+With the Telegram bridge on, the alert is posted in your chat with the packet itself below it.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `UNUSUAL_SKIP` | none | Checks to leave out, separated by commas, by the names in the table above. |
+| `UNUSUAL_APRSIS` | `false` | `true` looks at packets from APRS-IS as well as the radios. |
+| `UNUSUAL_DAYS` | `7` | How long an oddity from a station is remembered, and how far back the log is read at start. The log itself goes back no further than `PACKET_RETENTION_DAYS`. |
+| `UNUSUAL_ALTITUDE_FT` | `10000` | `flying` from this altitude. |
+| `UNUSUAL_SPEED_MPH` | `150` | `flying` from this speed. |
+| `UNUSUAL_BURST` | `20` | `busy` from this many packets in ten minutes. |
+| `UNUSUAL_MAX_PER_HOUR` | `6` | Never more alerts than this in an hour. |
+| `UNUSUAL_UNITS` | miles | `km` for distances, speeds and altitudes in metric. |
 
 ## Writing a plugin
 

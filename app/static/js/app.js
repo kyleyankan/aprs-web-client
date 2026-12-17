@@ -2533,7 +2533,7 @@ function beep(urgent = false) {
     });
   } catch { /* audio not available */ }
 }
-const ALERT_ICON = { emergency: "🚨", watch: "👀", range: "📍", quiet: "🔇", unheard: "📡", comeback: "🎈", digest: "📊", coverage: "📉", digiwatch: "🗼" };
+const ALERT_ICON = { emergency: "🚨", watch: "👀", range: "📍", quiet: "🔇", unheard: "📡", comeback: "🎈", digest: "📊", coverage: "📉", digiwatch: "🗼", unusual: "🧐" };
 const HEALTH_ALERTS = ["quiet", "unheard", "coverage"]; // about a connection, not a station: they open Stats
 // The server writes a range alert in km: show it in the display unit.
 const alertText = (a) => (a.kind === "range" && !metric()

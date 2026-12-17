@@ -1,5 +1,5 @@
-"""The plugins that watch the station itself: digipeater watch, noise and coverage watch, and
-the daily digest."""
+"""The plugins that watch the station itself: digipeater watch, noise and coverage watch, the
+daily digest, and unusual packets (what counts as unusual is in test_unusual.py)."""
 
 import asyncio
 import time
@@ -85,7 +85,7 @@ async def start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     """start("digiwatch", DIGIWATCH_...=value) runs the app with those plugins on.  Calling it
     again starts the app afresh on the same database."""
     for key in list(__import__("os").environ):
-        if key.split("_")[0] in ("DIGIWATCH", "COVERAGE", "DIGEST", "TELEGRAM", "COMEBACK"):
+        if key.split("_")[0] in ("DIGIWATCH", "COVERAGE", "DIGEST", "TELEGRAM", "COMEBACK", "UNUSUAL"):
             monkeypatch.delenv(key)
     fake = FakeTelegram(TOKEN, max_wait=0.2)
     monkeypatch.setattr(TelegramPlugin, "transport", httpx.ASGITransport(app=fake.app))
@@ -397,3 +397,80 @@ async def test_daily_digest_is_sent_at_its_time_and_once(start: Start) -> None:
         await asyncio.sleep(0.5)
         assert len(await r.alerts("digest")) == 1
         assert (await r.state("digest"))["status"]["Digests sent"] == 0
+
+
+# ------------------------------------------------------------- unusual packets
+async def unusual_ready(r: Run) -> Any:
+    """The plugin, once it has read the packet log."""
+    plugin = r.plugin("unusual")
+
+    async def learned() -> bool:
+        return plugin.learned is not None
+
+    await eventually(learned)
+    return plugin
+
+
+async def test_unusual_packets_are_announced_once_and_learned_from_the_log(start: Start) -> None:
+    long_path = "W1AW-9 asks for 7 hops (WIDE7-7); 2 is the usual limit"
+    balloon = "W3BAL-11 is at 45,000 ft and moving at 35 mph: a balloon or an aircraft"
+    async with start("unusual,telegram") as r:
+        await unusual_ready(r)
+        status = (await r.state("unusual"))["status"]
+        radio = r.station.cfg.tncs[0].name
+        assert status["Looking at"] == radio and status["Learned from"] == "0 packets of the last 7 days"
+        await r.stub.send_path("W1AW-9", POSITION, ["WIDE7-7"])
+        assert await r.until_alerts("unusual", 1) == [long_path]
+        # The same from the same station is not news; something else is.
+        await r.stub.send_path("W1AW-9", POSITION + " again", ["WIDE7-7"])
+        await r.stub.send("W3BAL-11", POSITION[:19] + "O090/030/A=045000Up")
+        assert await r.until_alerts("unusual", 2) == [long_path, balloon]
+
+        async def posted() -> bool:
+            return len(r.fake.sent) >= 2
+
+        # In the Telegram chat the packet itself is shown below the alert.
+        await eventually(posted)
+        assert r.fake.sent[0]["text"] == (
+            f"🧐 {long_path}\nHeard on {radio}:\nW1AW-9>APRS,WIDE7-7:{POSITION}"
+        )
+        status = (await r.state("unusual"))["status"]
+        assert status["Alerts raised"] == 2 and status["Last"] == balloon
+
+    # After a restart the packet log says what stations here already do.
+    async with start("unusual") as r:
+        plugin = await unusual_ready(r)
+        assert plugin.learned == 3
+        await r.stub.send_path("W1AW-9", POSITION + " once more", ["WIDE7-7"])
+        await r.stub.send_path("W4XYZ", POSITION, ["RELAY", "WIDE"])
+        relay = "W4XYZ uses a path that went out of use long ago (RELAY)"
+        assert await r.until_alerts("unusual", 3) == [long_path, balloon, relay]
+        assert (await r.state("unusual"))["status"]["Alerts raised"] == 1
+
+
+async def test_unusual_packets_settings(start: Start) -> None:
+    balloon = POSITION[:19] + "O090/030/A=045000Up"
+    async with start("unusual", UNUSUAL_SKIP="path, busy", UNUSUAL_MAX_PER_HOUR="1") as r:
+        plugin = await unusual_ready(r)
+        cfg = (await r.client.get("/api/config")).json() | {"mute_calls": "W2MUTE*"}
+        assert (await r.client.put("/api/config", json=cfg)).status_code == 200
+        await r.stub.send_path("W1AW-9", POSITION, ["WIDE7-7"])  # a check that is left out
+        await r.stub.send("W2MUTE-1", balloon)  # a muted callsign
+        await r.stub.send("W3AW", balloon)
+        await r.stub.send("W4AW", balloon)  # over the limit for the hour
+
+        async def held() -> bool:
+            return bool(plugin.held)
+
+        await eventually(held)
+        assert await r.alerts("unusual") == [
+            "W3AW is at 45,000 ft and moving at 35 mph: a balloon or an aircraft"
+        ]
+        status = (await r.state("unusual"))["status"]
+        assert status["Checks"] == "broken, type, jump, far, flying"
+        assert status["Held back (over 1 an hour)"] == 1 and status["Alerts raised"] == 1
+
+    async with start("unusual", UNUSUAL_SKIP="paths") as r:
+        assert (await r.state("unusual"))["error"].startswith("UNUSUAL_SKIP: there is no check called paths")
+    async with start("unusual", UNUSUAL_SKIP="", UNUSUAL_DAYS="a week") as r:
+        assert (await r.state("unusual"))["error"].startswith("UNUSUAL_DAYS, UNUSUAL_ALTITUDE_FT")

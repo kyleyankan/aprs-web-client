@@ -70,6 +70,7 @@ async def test_finds_plugins_and_runs_only_those_switched_on(tmp_path: Path) -> 
         "coverage",
         "digest",
         "digiwatch",
+        "unusual",
     }
     # What needs the internet is said for every plugin found, running or not.
     net = {p["name"]: (p["internet"], bool(p["internet_note"])) for p in state["plugins"]}
@@ -80,6 +81,7 @@ async def test_finds_plugins_and_runs_only_those_switched_on(tmp_path: Path) -> 
         "coverage": ("none", False),  # the three that watch the station work from its own radios
         "digest": ("none", False),
         "digiwatch": ("none", False),
+        "unusual": ("none", False),
     }
     assert entry(state, "telegram")["source"] == "built in" and entry(state, "telegram")["state"] == "off"
     assert entry(state, "recorder")["state"] == "off" and entry(state, "recorder")["title"] == "Recorder"
