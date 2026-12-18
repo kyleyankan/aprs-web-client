@@ -1,12 +1,15 @@
 """The plugin framework: finding plugins, feeding them events, and containing their faults."""
 
 import asyncio
+import copy
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from app.plugins import PluginContext, PluginStore
 from app.plugins import manager as manager_module
 from app.plugins.manager import PluginManager
 from tests.api.test_integration import eventually
@@ -44,6 +47,9 @@ class Recorder(Plugin):
     def status(self):
         return {"Greeting": self.ctx.setting("greeting", "none"), "Messages": len(self.messages)}
 """
+
+
+BUILT_IN = ("telegram", "comeback", "coverage", "digest", "digiwatch", "unusual")
 
 
 def make(tmp_path: Path, enabled: str, env: dict[str, str] | None = None) -> PluginManager:
@@ -247,3 +253,148 @@ async def test_a_plugin_that_does_not_state_its_internet_use_is_not_started(tmp_
         "Fetches the weather.",
     )
     await mgr.stop()
+
+
+def test_a_context_and_its_store_are_made_without_the_database() -> None:
+    """Not even a running event loop is needed: nothing is read until the store is used."""
+    station: Any = SimpleNamespace(mycall="N0TEST-5", cfg=SimpleNamespace(tncs=[]))
+    ctx = PluginContext("demo", station, {"DEMO_GREETING": " hello "})
+    assert isinstance(ctx.store, PluginStore)
+    assert ctx.mycall == "N0TEST-5" and ctx.setting("greeting") == "hello"
+    assert ctx.internals_used is False  # none of that reaches past the API
+    assert ctx.station is station and ctx.internals_used is True  # this does, and still works
+    # What is read from memory works on a station that is no more than this.
+    assert ctx.radios() == {} and ctx.connections() == [] and ctx.warnings() == []
+    assert ctx.connection_names("tnc1,is1") == "tnc1, is1"
+
+
+async def test_a_store_reaches_for_the_database_only_when_it_is_used(tmp_path: Path) -> None:
+    (tmp_path / "recorder.py").write_text(GOOD)
+    mgr = make(tmp_path, "recorder")  # a station with no database at all
+    await mgr.start()
+    plugin: Any = mgr.entries["recorder"].plugin
+    assert entry(mgr.state(), "recorder")["state"] == "running"
+    assert isinstance(plugin.ctx.store, PluginStore)
+    with pytest.raises(AttributeError, match="sm"):  # only now is the database asked for
+        await plugin.ctx.store.get("anything")
+    await mgr.stop()
+
+
+def test_the_frameworks_own_modules_are_not_taken_for_plugins(tmp_path: Path) -> None:
+    mgr = make(tmp_path, "")
+    mgr.discover()
+    package = Path(manager_module.__file__).parent
+    for name in ("_types", "_helpers", "_queries", "_store"):
+        assert (package / f"{name}.py").is_file() and name not in mgr.entries
+    assert set(mgr.entries) == {"telegram", "comeback", "coverage", "digest", "digiwatch", "unusual"}
+
+
+LISTENER = """
+from app.plugins import Plugin
+
+
+class Listener(Plugin):
+    name = "listener"
+    internet = ""
+
+    async def start(self):
+        self.got = []
+
+    async def on_event(self, event, data):
+        self.got.append((event, data))
+"""
+
+
+async def test_plugins_get_saved_settings_without_the_aprs_is_passcodes(tmp_path: Path) -> None:
+    (tmp_path / "listener.py").write_text(LISTENER)
+    mgr = make(tmp_path, "listener")
+    await mgr.start()
+    plugin: Any = mgr.entries["listener"].plugin
+    saved = {
+        "mycall": "N0TEST-5",
+        "watch_calls": "W1AW*",
+        "tncs": [
+            {"id": "tnc1", "kind": "kiss", "name": "VHF", "passcode": "-1"},
+            {"id": "is1", "kind": "aprsis", "name": "APRS-IS", "passcode": "12345", "filter": "r/40/-75/50"},
+        ],
+    }
+    as_sent = copy.deepcopy(saved)
+    other = {"id": 4, "tncs": [{"id": "tnc1", "passcode": "left alone"}]}  # not a config event
+    odd = [{"tncs": "none"}, {"mycall": "N0TEST-5"}, {"tncs": [None, "tnc1", {"passcode": "1"}]}]
+    mgr.publish("config", saved)
+    mgr.publish("status", other)
+    for data in odd:  # whatever it is handed, publish never raises
+        mgr.publish("config", data)
+
+    async def delivered() -> bool:
+        return len(plugin.got) == 5
+
+    await eventually(delivered)
+    event, got = plugin.got[0]
+    assert event == "config" and got == {
+        "mycall": "N0TEST-5",
+        "watch_calls": "W1AW*",
+        "tncs": [
+            {"id": "tnc1", "kind": "kiss", "name": "VHF"},
+            {"id": "is1", "kind": "aprsis", "name": "APRS-IS", "filter": "r/40/-75/50"},
+        ],
+    }
+    assert "12345" not in repr(plugin.got[0])
+    # What the app goes on to send to the Settings page is the event as it was.
+    assert saved == as_sent and got is not saved
+    assert plugin.got[1] == ("status", other) and plugin.got[1][1] is other
+    assert [data for _, data in plugin.got[2:]] == [
+        {"tncs": "none"},
+        {"mycall": "N0TEST-5"},
+        {"tncs": [None, "tnc1", {}]},
+    ]
+    assert entry(mgr.state(), "listener")["errors"] == 0
+    await mgr.stop()
+
+
+REACHING_IN = """
+from app.plugins import Plugin
+
+
+class Reaching(Plugin):
+    name = "reaching"
+    internet = ""
+
+    async def on_message(self, data):
+        self.call = self.ctx.station.mycall
+        self.again = self.ctx.station.cfg.tncs
+"""
+
+
+async def test_a_plugin_that_uses_the_apps_internals_is_marked_from_then_on(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "recorder.py").write_text(GOOD)
+    (tmp_path / "reaching.py").write_text(REACHING_IN)
+    (tmp_path / "broken.py").write_text("import nothing_like_this\n")
+    mgr = make(tmp_path, "recorder,reaching,broken")
+    await mgr.start()
+    plugin: Any = mgr.entries["reaching"].plugin
+
+    def marked() -> dict[str, Any]:
+        return {p["name"]: p["internals"] for p in mgr.state()["plugins"]}
+
+    # Every plugin found says it, running or not; nothing has reached in yet.
+    assert set(marked()) == {"recorder", "reaching", "broken", *BUILT_IN} and not any(marked().values())
+    assert all(value is False for value in marked().values())
+    with caplog.at_level(logging.WARNING, logger="app.plugins"):
+        for i in range(3):
+            mgr.publish("message", {"id": i})
+
+        async def delivered() -> bool:
+            return bool(entry(mgr.state(), "reaching")["events"] == 3)
+
+        await eventually(delivered)
+    assert plugin.call == "N0TEST-5" and plugin.again == [] and entry(mgr.state(), "reaching")["errors"] == 0
+    assert {name for name, value in marked().items() if value is True} == {"reaching"}
+    said = [rec.getMessage() for rec in caplog.records if rec.name == "app.plugins.base"]
+    assert said == [  # six uses, one line
+        "Plugin reaching uses ctx.station, the app's internals; an update can break it. See docs/plugins.md"
+    ]
+    await mgr.stop()
+    assert not any(marked().values())  # nothing is running any more

@@ -15,7 +15,8 @@ What counts as out of the ordinary (each check can be left out with UNUSUAL_SKIP
 It is news only the first time: a station that does the same odd thing every half hour is
 announced once, and again only after it has stopped for UNUSUAL_DAYS.  At start the plugin reads
 the packet log of those days to learn what is already normal for your station, so switching it
-on (or restarting the app) does not set off a burst of alerts.
+on (or restarting the app) does not set off a burst of alerts.  When the alerts of the last hour
+were raised is remembered across a restart, so UNUSUAL_MAX_PER_HOUR holds then too.
 
 Settings (environment variables):
 
@@ -36,15 +37,23 @@ import re
 from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from typing import Any, ClassVar
 
-from sqlalchemy import select
-
-from app.models import Packet
-from app.plugins._heard import KM_PER_MILE, distance, radios, span
-from app.plugins.base import Plugin, PluginError
-from app.services import aprs, heard
-from app.services.packet_info import haversine_km, used_digis
+from app.plugins import (
+    KM_PER_MILE,
+    ParsedPacket,
+    PathInfo,
+    Plugin,
+    PluginError,
+    Position,
+    distance_km,
+    format_distance,
+    format_span,
+    parse_packet,
+    parse_time,
+    read_path,
+)
 
 CHECKS = ("broken", "type", "path", "jump", "far", "flying", "busy")
 KNOT_MPH = 1.150779
@@ -64,6 +73,9 @@ JUMP_KM, JUMP_KMH = 80.0, 1000.0
 FAR_MIN_KM, FAR_BY = 80.0, 1.1  # a new record counts from here, and when it beats the old by this
 MAX_MPH = 700.0  # faster than an airliner: a damaged packet, not a station
 FORGET_FIX = timedelta(hours=6)
+HOUR = timedelta(hours=1)  # the stretch UNUSUAL_MAX_PER_HOUR counts alerts in
+CLOCK_SLACK = timedelta(minutes=1)  # a stored alert time may be this far ahead of the clock
+KEEP_TIMES = 1000  # the most alert times that are stored
 
 # Rarely sent kinds of packet, by their first character.  "<" (what a station can do) is routine
 # for iGates and is not here.
@@ -87,8 +99,13 @@ class Heard:
     src: str
     path: str
     info: str
-    pkt: aprs.AprsPacket
+    pkt: ParsedPacket
     radio: bool
+
+    @cached_property
+    def route(self) -> PathInfo:
+        """How this copy got here.  Worked out once, and only when a check asks."""
+        return read_path(self.src, self.path)
 
 
 @dataclass(frozen=True)
@@ -151,9 +168,7 @@ class Detector:
         if not _CALL.match(src) or src == self.mycall:
             return []  # a callsign damaged on the air says nothing about anyone
         self.packets += 1
-        hops = [p for p in path.split(",") if p]
-        pkt = aprs.parse(source, dest, [h.rstrip("*") for h in hops], info)
-        h = Heard(ts, src, path, info, pkt, radio)
+        h = Heard(ts, src, path, info, parse_packet(source, dest, path, info), radio)
         found: list[Finding] = []
         for check in self.on:
             found += getattr(self, f"_{check}")(h)
@@ -255,13 +270,14 @@ class Detector:
                 return [
                     Finding("path", "path:old", src, f"uses a path that went out of use long ago ({hop})")
                 ]
-        digis = used_digis(",".join(p for p in path.split(",") if not _Q.match(p))) if radio else []
+        # Without a * nobody repeated it.
+        digis = h.route.digipeaters if radio and "*" in path else ()
         if len(digis) >= MANY_DIGIS:
             text = f"was repeated {len(digis)} times before it got here ({', '.join(digis)})"
             return [Finding("path", "path:many", src, text)]
         return []
 
-    def _station_fix(self, pkt: aprs.AprsPacket) -> aprs.Position | None:
+    def _own_fix(self, pkt: ParsedPacket) -> Position | None:
         """The sender's own position: not an object's, and not one brought in from the internet."""
         if pkt.type != "position" or pkt.third_party or pkt.position is None:
             return None
@@ -269,14 +285,14 @@ class Detector:
 
     def _jump(self, h: Heard) -> list[Finding]:
         ts, src, pkt = h.ts, h.src, h.pkt
-        pos = self._station_fix(pkt)
+        pos = self._own_fix(pkt)
         if pos is None or (abs(pos.lat) <= 0.05 and abs(pos.lon) <= 0.05):
             return []
         before = self.fix.get(src)
         self.fix[src] = (pos.lat, pos.lon, ts)
         if before is None or not timedelta(0) < ts - before[2] <= JUMP_WITHIN:
             return []
-        km = haversine_km(before[0], before[1], pos.lat, pos.lon)
+        km = distance_km(before[0], before[1], pos.lat, pos.lon)
         hours = max((ts - before[2]).total_seconds(), 1.0) / 3600
         if km < JUMP_KM or km / hours < JUMP_KMH:
             return []
@@ -285,20 +301,19 @@ class Detector:
                 "jump",
                 "jump",
                 src,
-                f"jumped {distance(km, self.units)} in {span(ts - before[2])}: a bad position, "
+                f"jumped {format_distance(km, self.units)} in {format_span(ts - before[2])}: a bad position, "
                 "or two stations using one callsign",
             )
         ]
 
     def _far(self, h: Heard) -> list[Finding]:
-        ts, src, path, pkt, radio = h.ts, h.src, h.path, h.pkt, h.radio
-        pos = self._station_fix(pkt)
+        ts, src, pkt, radio = h.ts, h.src, h.pkt, h.radio
+        pos = self._own_fix(pkt)
         if pos is None or not radio or self.home is None or (abs(pos.lat) <= 0.05 and abs(pos.lon) <= 0.05):
             return []
-        route = heard.route(src, path)
-        if not route.radio or route.relayed or route.last != src:
+        if not h.route.direct:
             return []  # a digipeater passed it on: no telling how far the last hop was
-        km = haversine_km(self.home[0], self.home[1], pos.lat, pos.lon)
+        km = distance_km(self.home[0], self.home[1], pos.lat, pos.lon)
         today = self.far_by_day.setdefault(ts.toordinal(), {})
         today[src] = max(km, today.get(src, 0.0))
         # Against every other station: one that drifts away must not raise the bar for itself.
@@ -306,14 +321,14 @@ class Detector:
         if km < FAR_MIN_KM or not old or km < old * FAR_BY:
             return []
         text = (
-            f"was heard directly from {distance(km, self.units)} away, farther than any other station "
-            f"in the last {span(self.keep)} ({old_call} at {distance(old, self.units)})"
+            f"was heard directly from {format_distance(km, self.units)} away, farther than any other "
+            f"station in the last {format_span(self.keep)} ({old_call} at {format_distance(old, self.units)})"
         )
         return [Finding("far", "far", src, text)]
 
     def _flying(self, h: Heard) -> list[Finding]:
         src, pkt = h.src, h.pkt
-        pos = self._station_fix(pkt)
+        pos = self._own_fix(pkt)
         if pos is None or pkt.weather is not None:
             return []  # in a weather report the "speed" is the wind
         mph = (pos.speed_knots or 0.0) * KNOT_MPH
@@ -338,7 +353,7 @@ class Detector:
         n = self._count(self.recent, src, ts, BURST_WITHIN)
         if n < self.burst:
             return []
-        return [Finding("busy", "busy", src, f"sent {n} packets in {span(BURST_WITHIN)}")]
+        return [Finding("busy", "busy", src, f"sent {n} packets in {format_span(BURST_WITHIN)}")]
 
 
 class UnusualPlugin(Plugin):
@@ -391,56 +406,65 @@ class UnusualPlugin(Plugin):
         self.waiting: list[tuple[datetime, str, str, str, str, bool]] = []  # heard while learning
         self.raised = 0
         self.held = 0
-        self.times: deque[datetime] = deque()
+        self.times: deque[datetime] = deque()  # when the alerts of the last hour were raised
         self.last = ""
+        await self._remember()
+
+    async def _remember(self) -> None:
+        """Take up the times of the alerts raised in the hour before the app stopped, so that
+        UNUSUAL_MAX_PER_HOUR holds across a restart."""
+        try:
+            kept = await self.ctx.store.get("alert_times")
+        except Exception:  # whatever is wrong with what is stored must not keep the plugin off
+            self.log.exception("Could not read when the last alerts were raised; starting without it")
+            kept = []
+        if kept is None:
+            return  # nothing was ever stored
+        if not isinstance(kept, list):
+            self.log.warning("What is stored about the last alerts cannot be read; starting without it")
+            kept = []
+        # Stored as text.  A number is no time, though it could be read as a date.
+        times = [parse_time(t) if isinstance(t, str) else None for t in kept]
+        if None in times:
+            self.log.warning("Some of the stored times of the last alerts cannot be read; they are left out")
+        now = datetime.now(UTC)
+        # One from the future (the clock was set back) would hold alerts back for more than an hour.
+        self.times = deque(sorted(t for t in times if t is not None and -CLOCK_SLACK <= now - t <= HOUR))
+        await self._save()  # without what is over an hour old or could not be read
+
+    async def _save(self) -> None:
+        """Remember the times of the last hour's alerts across a restart.  Costs nothing when
+        nothing changed."""
+        try:
+            await self.ctx.store.set("alert_times", [t.isoformat() for t in list(self.times)[-KEEP_TIMES:]])
+        except Exception:  # the plugin goes on without it
+            self.log.exception("Could not save when the last alerts were raised")
 
     def _home(self) -> tuple[float, float] | None:
         """Where this station is, as set in Settings (it can change while the app runs)."""
-        cfg = self.ctx.station.cfg
-        if cfg.beacon_lat is None or cfg.beacon_lon is None:
-            return None
-        return (cfg.beacon_lat, cfg.beacon_lon)
+        return self.ctx.my_position()
 
     def _listening(self) -> dict[str, bool]:
         """The connections whose packets are looked at: id -> is it a radio."""
-        mine = radios(self.ctx.station)
-        out = dict.fromkeys(mine, True)
+        out = dict.fromkeys(self.ctx.radios(), True)
         if self.aprsis:
-            out |= {t.id: False for t in self.ctx.station.cfg.tncs if t.enabled and t.id not in mine}
+            out |= {c.id: False for c in self.ctx.connections() if c.enabled and c.id not in out}
         return out
 
     # ---------------------------------------------------------------- learning
     async def learn(self) -> None:
         """Run the packet log through the detector, so what stations here already do is not
         news.  The reading is done off the event loop, a chunk at a time."""
-        station, det = self.ctx.station, self.detector
+        det = self.detector
         conns = self._listening()
         since = datetime.now(UTC) - det.keep
-        last_id, count = 0, 0
-        while conns:
-            q = (
-                select(Packet.id, Packet.ts, Packet.source, Packet.dest, Packet.path, Packet.info, Packet.via)
-                .where(
-                    Packet.id > last_id,
-                    Packet.direction == "rx",
-                    Packet.duplicate.is_(False),
-                    Packet.via.in_(sorted(conns)),
-                    Packet.ts >= since,
+        count = 0
+        if conns:
+            async for batch in self.ctx.packet_log(since, connections=sorted(conns), chunk=self.CHUNK):
+                count += len(batch)
+                await asyncio.to_thread(
+                    self._learn, [(p.ts, p.source, p.dest, p.path, p.info, conns[p.via]) for p in batch]
                 )
-                .order_by(Packet.id)
-                .limit(self.CHUNK)
-            )
-            async with station.sm() as s:
-                rows = (await s.execute(q)).all()
-            if not rows:
-                break
-            last_id = rows[-1][0]
-            count += len(rows)
-            batch = [
-                (ts if ts.tzinfo else ts.replace(tzinfo=UTC), src, dest, path or "", info or "", conns[via])
-                for _, ts, src, dest, path, info, via in rows
-            ]
-            await asyncio.to_thread(self._learn, batch)
         self._learn(self.waiting)
         self.waiting = []
         self.learned = count
@@ -470,7 +494,7 @@ class UnusualPlugin(Plugin):
         who = fresh[0].who
         if self.ctx.is_muted(who):
             return
-        while self.times and now - self.times[0] > timedelta(hours=1):
+        while self.times and now - self.times[0] > HOUR:
             self.times.popleft()
         if len(self.times) >= self.max_per_hour:
             self.held += 1
@@ -482,6 +506,7 @@ class UnusualPlugin(Plugin):
         await self.ctx.alert(who, text, detail=f"🧐 {text}\nHeard on {heard_on}:\n{raw}")
         self.raised += 1
         self.last = text
+        await self._save()
 
     async def run(self) -> None:
         if self.learned is None:
@@ -492,7 +517,7 @@ class UnusualPlugin(Plugin):
 
     def status(self) -> dict[str, Any]:
         det = self.detector
-        names = {t.id: t.name for t in self.ctx.station.cfg.tncs}
+        names = {c.id: c.name for c in self.ctx.connections()}
         conns = self._listening()
         out: dict[str, Any] = {
             "Looking at": ", ".join(names.get(c, c) for c in conns)
@@ -500,14 +525,14 @@ class UnusualPlugin(Plugin):
             "Checks": ", ".join(det.on),
             "Learned from": "reading the packet log…"
             if self.learned is None
-            else f"{self.learned} packets of the last {span(det.keep)}",
+            else f"{self.learned} packets of the last {format_span(det.keep)}",
             "Alerts raised": self.raised,
         }
         if self.held:
             out[f"Held back (over {self.max_per_hour} an hour)"] = self.held
         far_km, far_call = det.farthest(datetime.now(UTC))
         if far_km and "far" in det.on:
-            out["Farthest heard directly"] = f"{far_call}, {distance(far_km, det.units)}"
+            out["Farthest heard directly"] = f"{far_call}, {format_distance(far_km, det.units)}"
         if self.last:
             out["Last"] = self.last
         return out

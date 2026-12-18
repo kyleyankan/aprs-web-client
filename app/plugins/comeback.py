@@ -5,6 +5,9 @@ Which callsigns: the watch list on the Settings page, plus COMEBACK_CALLS.  So t
 heard wherever it happens, the plugin also asks the APRS-IS connections for those callsigns
 worldwide, on top of the usual area.
 
+When each callsign was last heard is kept across a restart, so one that has been silent for so
+long that the app itself has forgotten it still comes back with its real silence.
+
 Settings (environment variables):
 
     COMEBACK_CALLS        more callsigns to follow, separated by commas; * stands for anything
@@ -16,17 +19,24 @@ Settings (environment variables):
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from app.plugins.base import Plugin, PluginError
+from app.plugins import Plugin, PluginError, parse_time
 
 # What may go in an APRS-IS filter: a callsign or object name, with * as a wildcard.
 _FILTERABLE = re.compile(r"^[A-Z0-9*-]{1,12}$")
 MIN_FIXED = 4  # a pattern needs this many characters before its first * to be asked of APRS-IS
 MAX_FILTER_CALLS = 40  # APRS-IS servers cut a login line that is too long
+# What is kept across a restart, in the plugin's store: {name: when it was last heard}.
+STORE_KEY = "last_heard"
+REMEMBER = 500  # the most names kept there: those heard last
+SAVE_EVERY = 600.0  # seconds between saves when no alert was raised
+AHEAD = timedelta(minutes=5)  # a saved time later than this from now cannot be right
 
 
 def too_broad(pattern: str) -> bool:
@@ -41,14 +51,6 @@ def span(gap: timedelta) -> str:
     if hours >= 1:
         return f"{hours} h"
     return f"{int(gap.total_seconds() // 60)} min"
-
-
-def parse_time(value: Any) -> datetime | None:
-    try:
-        when = datetime.fromisoformat(str(value))
-    except ValueError:
-        return None
-    return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
 class ComebackPlugin(Plugin):
@@ -78,14 +80,63 @@ class ComebackPlugin(Plugin):
         self.last_heard: dict[str, datetime] = {}  # name -> when it was last heard
         self.raised = 0
         self.ready = False
-        await self._follow(self.ctx.station.cfg.watch_calls)
+        self.save_failed = False
+        await self._follow(self.ctx.watch_calls(), await self._remembered())
+
+    async def run(self) -> None:
+        """Saves the times now and then, so that little is lost when the app is stopped hard."""
+        while True:
+            await asyncio.sleep(SAVE_EVERY)
+            await self._save()
+
+    async def stop(self) -> None:
+        await self._save()
 
     async def on_config(self, cfg: dict[str, Any]) -> None:
         """The watch list may have been edited on the Settings page."""
-        await self._follow(str(cfg.get("watch_calls") or ""))
+        await self._follow(self.ctx.watch_calls())
 
-    async def _follow(self, watch_list: str) -> None:
-        listed = [p.strip().upper() for p in watch_list.splitlines()] if self.use_watch_list else []
+    async def _remembered(self) -> dict[str, datetime]:
+        """What an earlier run saved: name -> when it was last heard.  Whatever cannot be read
+        (a value from another version, a row edited by hand) is left out: the plugin then knows
+        as much as it did before it kept anything."""
+        out: dict[str, datetime] = {}
+        try:
+            stored = await self.ctx.store.get(STORE_KEY)
+            if stored is None:
+                return out
+            if not isinstance(stored, dict):
+                raise TypeError(f"expected names and times, found {type(stored).__name__}")
+            latest = datetime.now(UTC) + AHEAD
+            for name, value in stored.items():
+                when = parse_time(value) if isinstance(value, str) else None
+                if when is not None and when <= latest:
+                    out[name] = when.astimezone(UTC)  # the alert gives it as UTC
+            if len(out) < len(stored):
+                self.log.warning(
+                    "%d of the %d saved times could not be used and were left out",
+                    len(stored) - len(out),
+                    len(stored),
+                )
+        except Exception as exc:  # what was saved must never keep the plugin from starting
+            self.log.warning("The saved times could not be read (%s); starting without them", exc)
+            return {}
+        return out
+
+    async def _save(self) -> None:
+        """Keep the times for the next start.  Costs nothing when none has changed."""
+        newest = sorted(self.last_heard.items(), key=lambda item: (item[1], item[0]), reverse=True)
+        try:
+            await self.ctx.store.set(STORE_KEY, {n: t.isoformat() for n, t in newest[:REMEMBER]})
+        except Exception as exc:  # the alerts matter more than what is kept for the next start
+            if not self.save_failed:
+                self.log.warning("The times could not be saved for the next start: %s", exc)
+            self.save_failed = True
+        else:
+            self.save_failed = False
+
+    async def _follow(self, watch_list: list[str], remembered: Mapping[str, datetime] | None = None) -> None:
+        listed = [p.strip().upper() for p in watch_list] if self.use_watch_list else []
         patterns = list(dict.fromkeys(p for p in [*self.own, *listed] if p))
         if patterns == self.patterns and self.ready:
             return
@@ -97,8 +148,15 @@ class ComebackPlugin(Plugin):
             when = parse_time(st["last_heard"])
             if when is not None:
                 self.last_heard.setdefault(st["name"], when)
+        # A callsign the app has forgotten since still has the time an earlier run saved.  What
+        # the app knows always rules: a saved time is only for a name it no longer has.
+        have = {st["name"] for st in known}
+        for name, when in (remembered or {}).items():
+            if name not in have:
+                self.last_heard.setdefault(name, when)
         self.last_heard = {n: t for n, t in self.last_heard.items() if self._matches(n)}
         await self._ask_aprsis()
+        await self._save()
 
     def _matches(self, *names: str | None) -> bool:
         return any(fnmatch.fnmatchcase(n.upper(), p) for p in self.patterns for n in names if n)
@@ -151,6 +209,7 @@ class ComebackPlugin(Plugin):
             text += f" (heard on {self.ctx.connection_names(','.join(fresh))})"
         await self.ctx.alert(name, text)
         self.raised += 1
+        await self._save()
 
     def status(self) -> dict[str, Any]:
         out: dict[str, Any] = {

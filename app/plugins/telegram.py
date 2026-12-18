@@ -37,14 +37,18 @@ from datetime import UTC, datetime
 from typing import Any, ClassVar, NamedTuple
 
 import httpx
-from sqlalchemy import func, select
 
-from app.models import Message
-from app.plugins.base import Plugin, PluginError
-from app.services import aprs
-from app.services.packet_info import haversine_km
-from app.services.station import TxDisabled
-from app.services.tnc import TncNotConnected
+from app.plugins import (
+    MAX_MESSAGE_TEXT,
+    AprsError,
+    Plugin,
+    PluginError,
+    TxDisabled,
+    distance_km,
+    format_distance,
+    parse_time,
+    split_message,
+)
 
 POLL_S = 25  # how long Telegram holds a getUpdates call open
 MAX_AGE_S = 600  # a Telegram message older than this is not transmitted (it waited while we were down)
@@ -93,7 +97,7 @@ HELP = (
     "message. A callsign can follow any of these commands directly.\n"
     "/who and /mute also work as a reply to an alert; a plain reply to an alert sends nothing.\n"
     "/cancel stops a question I asked.\n"
-    f"APRS carries {aprs.MAX_MESSAGE_TEXT} characters per message; longer text is split, up to "
+    f"APRS carries {MAX_MESSAGE_TEXT} characters per message; longer text is split, up to "
     f"{MAX_PARTS} messages."
 )
 
@@ -487,16 +491,18 @@ class TelegramPlugin(Plugin):
         if time.time() - float(post.get("date") or 0) > MAX_AGE_S:
             await answer("Not sent: this arrived while the bridge was offline and is now too old.")
             return
-        parts = aprs.split_text(text)
+        parts = split_message(text)
         if len(parts) > MAX_PARTS:
             await answer(
-                f"Not sent: too long. APRS carries {aprs.MAX_MESSAGE_TEXT} characters per message "
+                f"Not sent: too long. APRS carries {MAX_MESSAGE_TEXT} characters per message "
                 f"and this would take {len(parts)}; the most is {MAX_PARTS}."
             )
             return
         try:
             sent = await self.ctx.send_message(target, text)
-        except (TxDisabled, TncNotConnected, aprs.AprsError) as exc:
+        except (TxDisabled, AprsError) as exc:
+            # Transmit is off, or the callsign is longer than the 9 characters an APRS message
+            # can be addressed to.
             await answer(f"Not sent: {exc}")
             return
         self.transmitted += len(sent)
@@ -548,9 +554,8 @@ class TelegramPlugin(Plugin):
             return
         call = arg or about
         if not call:
-            cfg = self.ctx.station.cfg
             if cmd == "unmute":
-                listed = [*cfg.mute_calls.splitlines(), *cfg.block_calls.splitlines()]
+                listed = [*self.ctx.mute_calls(), *self.ctx.block_calls()]
                 if not listed:
                     await answer("Nobody is muted or blocked.")
                     return
@@ -593,34 +598,18 @@ class TelegramPlugin(Plugin):
     async def _recent(self, incoming: bool = False) -> list[str]:
         """The stations messages were last exchanged with (or only received from), newest first:
         the callsigns offered as buttons under a question."""
-        station = self.ctx.station
-        directions = ("in",) if incoming else ("in", "out")
-        async with station.sm() as s:
-            q = select(Message.direction, Message.source, Message.addressee)
-            q = q.where(Message.direction.in_(directions)).order_by(Message.ts.desc()).limit(300)
-            rows = (await s.execute(q)).all()
-        calls: list[str] = []
-        for direction, source, addressee in rows:
-            call = (addressee if direction == "out" else source).upper()
-            known = call in calls or call == station.mycall or call in station.cfg.groups
-            if _CALL.match(call) and not known:
-                calls.append(call)
-        return calls[:SUGGEST]
+        return await self.ctx.recent_contacts(SUGGEST, incoming_only=incoming)
 
     async def _status_text(self) -> str:
-        station = self.ctx.station
-        st = station.status()
-        switch = "on" if st["tx_enabled"] else "paused" if st["tx_paused"] else "off (no callsign set)"
-        lines = [f"{st['mycall']}: transmit {switch}"]
-        for t in st["tncs"]:
-            if t["enabled"]:
-                lines.append(f"{t['name']}: {'connected' if t['connected'] else 'NOT connected'}")
-        async with station.sm() as s:
-            unread = select(func.count()).where(Message.direction == "in", Message.read.is_(False))
-            lines.append(f"Unread messages: {(await s.execute(unread)).scalar_one()}")
-        for label, patterns in (("Muted", station.cfg.mute_calls), ("Blocked", station.cfg.block_calls)):
+        switch = {"on": "on", "paused": "paused", "off": "off (no callsign set)"}[self.ctx.transmit_state()]
+        lines = [f"{self.ctx.mycall}: transmit {switch}"]
+        for c in self.ctx.connections():
+            if c.enabled:
+                lines.append(f"{c.name}: {'connected' if c.connected else 'NOT connected'}")
+        lines.append(f"Unread messages: {(await self.ctx.message_counts()).unread}")
+        for label, patterns in (("Muted", self.ctx.mute_calls()), ("Blocked", self.ctx.block_calls())):
             if patterns:
-                lines.append(f"{label}: {', '.join(patterns.splitlines())}")
+                lines.append(f"{label}: {', '.join(patterns)}")
         if self.current:
             lines.append(f"Plain messages here go to {self.current}")
         return "\n".join(lines)
@@ -632,18 +621,17 @@ class TelegramPlugin(Plugin):
         if not found:
             return f"{call} has not been heard, or not for a long while."
         found.sort(key=lambda st: st["last_heard"], reverse=True)
-        cfg = self.ctx.station.cfg
+        me = self.ctx.my_position()
         lines = []
         for st in found[:5]:
-            when = datetime.fromisoformat(st["last_heard"])
-            line = f"{st['name']}: heard {ago(when if when.tzinfo else when.replace(tzinfo=UTC))}"
+            when = parse_time(st["last_heard"])
+            line = f"{st['name']}: heard {ago(when)}" if when else f"{st['name']}: heard"
             on = self.ctx.connection_names(",".join(st.get("heard_on") or {}))
             line += f" on {on}" if on else ""
             if st.get("lat") is not None and st.get("lon") is not None:
                 line += f", at {st['lat']:.3f}, {st['lon']:.3f}"
-                if cfg.beacon_lat is not None and cfg.beacon_lon is not None:
-                    km = haversine_km(cfg.beacon_lat, cfg.beacon_lon, st["lat"], st["lon"])
-                    line += f" ({km * 0.621371:.0f} mi from you)"
+                if me is not None:
+                    line += f" ({format_distance(distance_km(*me, st['lat'], st['lon']))} from you)"
             if st.get("comment"):
                 line += f"\n   {st['comment'][:80]}"
             lines.append(line)

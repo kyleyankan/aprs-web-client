@@ -5,6 +5,8 @@ What it reports: packets and stations heard, in all and per connection; stations
 before; the farthest station a radio heard directly; messages; alerts; and any trouble that is
 showing now.
 
+When the last digest went out is remembered, so a restart that morning does not send it again.
+
 Settings (environment variables):
 
     DIGEST_AT     when to send it, as HH:MM (default: 08:00)
@@ -18,19 +20,17 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import distinct, func, select
-
-from app.models import Alert, Message, Packet, Station
-from app.plugins._heard import distance, farthest, heard_between, radios
-from app.plugins.base import Plugin, PluginError
+from app.plugins import Plugin, PluginError, distance_km, format_distance, parse_time
 
 DAY = timedelta(days=1)
 CATCH_UP = timedelta(hours=3)  # started this soon after the hour: send the one that was missed
 NEW_NAMED = 5
+MAX_NEW = 50_000  # new stations that are counted; the API hands out no more
 
 
 class DigestPlugin(Plugin):
@@ -78,118 +78,77 @@ class DigestPlugin(Plugin):
             await self.send()
 
     async def _sent_since(self, since: datetime) -> bool:
-        async with self.ctx.station.sm() as s:
-            q = select(func.count()).select_from(Alert).where(Alert.kind == self.name, Alert.ts >= since)
-            return bool((await s.execute(q)).scalar_one())
+        """Was a digest sent since then?  The store has the time of the last one.  When that
+        does not say so, the digest's own alerts are asked as well: they are all there is on
+        the first run after an update, but the operator can clear them."""
+        try:
+            kept = await self.ctx.store.get("last_sent")
+        except Exception:  # whatever is wrong with what is stored: the alerts are asked
+            self.log.exception("Could not read when the last digest was sent; going by the alerts")
+            kept = None
+        last = parse_time(kept) if isinstance(kept, str) else None
+        if kept is not None and last is None:
+            self.log.warning("What is stored as the time of the last digest is no time; going by the alerts")
+        if last is not None and last >= since:
+            return True
+        return bool((await self.ctx.alert_counts(since)).get(self.name))
 
     async def send(self, now: datetime | None = None) -> None:
         now = now or datetime.now(UTC)
         text, short = await self.compose(now)
         await self.ctx.alert(self.ctx.mycall, short, detail=text)
         self.last_sent, self.last_text, self.sent = now, short, self.sent + 1
+        try:
+            await self.ctx.store.set("last_sent", now.isoformat())
+        except Exception:  # it was sent all the same
+            self.log.exception("Could not save when the digest was sent")
+
+    async def _farthest(self, calls: Collection[str]) -> tuple[float, str] | None:
+        """How far the farthest of these stations is from this station's own position, in km,
+        and which one it is.  None when this station has no position set, or none of them has
+        one."""
+        home = self.ctx.my_position()
+        if home is None or not calls:
+            return None
+        spots = await self.ctx.positions(calls)
+        return max(((distance_km(*home, *at), call) for call, at in spots.items()), default=None)
 
     async def compose(self, now: datetime) -> tuple[str, str]:
         """The digest for the 24 hours before ``now``: the full text, and one line of it."""
-        station = self.ctx.station
         since, before = now - DAY, now - 2 * DAY
-        heard_rx = [Packet.direction == "rx", Packet.source != station.mycall]
-        today = [*heard_rx, Packet.ts >= since, Packet.ts < now]
-        async with station.sm() as s:
-            per = (
-                await s.execute(
-                    select(Packet.via, func.count(), func.count(distinct(Packet.source)))
-                    .where(*today)
-                    .group_by(Packet.via)
-                )
-            ).all()
-            stations = (
-                await s.execute(select(func.count(distinct(Packet.source))).where(*today))
-            ).scalar_one()
-            day_before = (
-                await s.execute(
-                    select(func.count())
-                    .select_from(Packet)
-                    .where(*heard_rx, Packet.ts >= before, Packet.ts < since)
-                )
-            ).scalar_one()
-            oldest = (await s.execute(select(func.min(Packet.ts)))).scalar_one_or_none()
-            sent = (
-                await s.execute(
-                    select(func.count())
-                    .select_from(Packet)
-                    .where(Packet.direction == "tx", Packet.ts >= since, Packet.ts < now)
-                )
-            ).scalar_one()
-            new = [
-                n
-                for (n,) in (
-                    await s.execute(
-                        select(Station.name)
-                        .where(
-                            Station.first_heard >= since,
-                            Station.kind == "station",
-                            Station.local.is_not(True),
-                        )
-                        .order_by(Station.first_heard.desc())
-                    )
-                ).all()
-            ]
-            by_direction = (
-                await s.execute(
-                    select(Message.direction, func.count())
-                    .where(Message.ts >= since, Message.ts < now, Message.direction.in_(("in", "out")))
-                    .group_by(Message.direction)
-                )
-            ).all()
-            messages: dict[str, int] = {direction: count for direction, count in by_direction}
-            unacked = (
-                await s.execute(
-                    select(func.count())
-                    .select_from(Message)
-                    .where(Message.ts >= since, Message.direction == "out", Message.status == "failed")
-                )
-            ).scalar_one()
-            alerts = (
-                await s.execute(
-                    select(Alert.kind, func.count())
-                    .where(Alert.ts >= since, Alert.ts < now, Alert.kind != self.name)
-                    .group_by(Alert.kind)
-                    .order_by(func.count().desc(), Alert.kind)
-                )
-            ).all()
+        today = await self.ctx.packet_counts(since, now)
+        total, stations, sent = today.packets, today.stations, today.sent
+        day_before = (await self.ctx.packet_counts(before, since)).packets
+        oldest = (await self.ctx.log_range()).oldest
+        new = await self.ctx.new_stations(since, now, limit=MAX_NEW)
+        messages = await self.ctx.message_counts(since, now)
+        alerts = await self.ctx.alert_counts(since, now)
+        alerts.pop(self.name, None)  # the digests themselves
 
-        names = {t.id: t.name for t in station.cfg.tncs}
-        by_conn = sorted(
-            per, key=lambda row: [t.id for t in station.cfg.tncs].index(row[0]) if row[0] in names else 99
-        )
-        total = sum(count for _, count, _ in per)
+        names = {c.id: c.name for c in self.ctx.connections()}
 
         best: tuple[str, float, str] | None = None  # callsign, km, connection name
-        for conn, name in radios(station).items():
-            far = await farthest(station, (await heard_between(station, conn, since, now)).direct)
-            if far and (best is None or far[1] > best[1]):
-                best = (far[0], far[1], name)
+        for conn, name in self.ctx.radios().items():
+            far = await self._farthest((await self.ctx.heard_between(conn, since, now)).direct)
+            if far and (best is None or far[0] > best[1]):
+                best = (far[1], far[0], name)
 
-        trouble = [str(w["text"]).split(". ")[0].rstrip(".") for w in station.health]
+        trouble = [w.split(". ")[0].rstrip(".") for w in self.ctx.warnings()]
         trouble += [
-            f"{t['name']} is not connected"
-            for t in station.tnc_status()
-            if t["enabled"] and not t["connected"]
+            f"{c.name} is not connected" for c in self.ctx.connections() if c.enabled and not c.connected
         ]
 
         local = now.astimezone(self.tz)
-        lines = [f"📊 {station.mycall} daily digest · {local:%a %b %-d}"]
+        lines = [f"📊 {self.ctx.mycall} daily digest · {local:%a %b %-d}"]
         change = ""
-        if oldest is not None and day_before:
-            oldest = oldest if oldest.tzinfo else oldest.replace(tzinfo=UTC)
-            if oldest <= before + timedelta(hours=1):
-                change = f" ({100 * (total - day_before) / day_before:+.0f}% on the day before)"
+        if oldest is not None and day_before and oldest <= before + timedelta(hours=1):
+            change = f" ({100 * (total - day_before) / day_before:+.0f}% on the day before)"
         lines.append(f"Heard {total:,} packets from {stations:,} stations{change}")
-        if by_conn:
+        if today.by_connection:  # in the operator's order; a connection that is gone comes last
             lines.append(
                 " · ".join(
-                    f"{names.get(via, via or '?')} {count:,} ({calls:,} stations)"
-                    for via, count, calls in by_conn
+                    f"{names.get(via, via or '?')} {c.packets:,} ({c.stations:,} stations)"
+                    for via, c in today.by_connection.items()
                 )
             )
         if new:
@@ -198,18 +157,20 @@ class DigestPlugin(Plugin):
         else:
             lines.append("New stations: none")
         if best:
-            lines.append(f"Farthest heard directly: {best[0]}, {distance(best[1], self.units)} on {best[2]}")
-        got, out = int(messages.get("in", 0)), int(messages.get("out", 0))
-        never = f" ({unacked} never acknowledged)" if unacked else ""
+            lines.append(
+                f"Farthest heard directly: {best[0]}, {format_distance(best[1], self.units)} on {best[2]}"
+            )
+        got, out = messages.received, messages.sent
+        never = f" ({messages.unacknowledged} never acknowledged)" if messages.unacknowledged else ""
         lines.append(f"Messages: {got} received, {out} sent{never}")
         lines.append(f"Transmitted {sent:,} packets")
         if alerts:
-            lines.append("Alerts: " + ", ".join(f"{count} {kind}" for kind, count in alerts))
+            lines.append("Alerts: " + ", ".join(f"{count} {kind}" for kind, count in alerts.items()))
         lines.append("Trouble now: " + "; ".join(trouble) if trouble else "No trouble showing now.")
 
         short = f"Daily digest: {total:,} packets from {stations:,} stations in 24 h, {len(new)} new"
         if best:
-            short += f", farthest direct {distance(best[1], self.units)} ({best[0]})"
+            short += f", farthest direct {format_distance(best[1], self.units)} ({best[0]})"
         short += f", {got} message{'' if got == 1 else 's'} received"
         if trouble:
             short += f". Trouble: {'; '.join(trouble)}"

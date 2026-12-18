@@ -188,8 +188,9 @@ SSID of that callsign.
   "W1AW-11 is back after 3 days 5 h: last heard Dec 13 00:39 UTC, now at 40.200, -75.460
   (heard on APRS-IS)".
 - The first time a followed callsign is ever heard is an alert too. The app forgets stations it
-  has not heard for `STATION_RETENTION_DAYS` (30), so a return after longer than that reads as a
-  first time.
+  has not heard for `STATION_RETENTION_DAYS` (30). The plugin keeps its own note of when the
+  500 followed callsigns heard most recently were last heard, across restarts too, so a return
+  after longer than that still gives the real silence.
 - With the Telegram bridge on, the alert is posted in your chat as well (`TELEGRAM_ALERTS`).
 - **It widens the APRS-IS filter.** Your APRS-IS connections normally ask for an area around you,
   which a balloon over another continent is not in. The plugin adds the followed callsigns to that
@@ -239,8 +240,10 @@ through APRS-IS do not count.
   your radios hear it again after 9 h".
 - It says nothing while your radios hear nothing at all. That is a radio problem, and the app
   has its own warning for it.
-- One that was already silent when the app started is shown on the **Plugins** page and not
-  announced a second time.
+- It remembers across a restart which ones it has announced: those are shown on the **Plugins**
+  page and not announced a second time. One that passed the 6 hours while the app was stopped is
+  announced once the app is back. The first time the plugin ever runs, one that is already
+  silent is shown and not announced.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -390,6 +393,10 @@ built-in one of the same name.
 A plugin runs inside the app with everything the app can do, transmitting included. Only install
 ones you trust.
 
+A plugin imports what it needs from `app.plugins` and reaches the app through `self.ctx`. Those
+two are the plugin API, [described below](#what-the-app-gives-a-plugin); the rest of the app is
+its inside and can change in any release.
+
 This one writes every bulletin it hears to the log, and thanks anyone who sends the word "ping":
 
 ```python
@@ -456,33 +463,227 @@ Events are the same ones the web page receives. `data` is a dictionary; treat it
 | `packet` | Every packet received or sent | `id`, `ts`, `direction` (`rx`, `tx`), `source`, `dest`, `path`, `info`, `ptype`, `via`, `duplicate` |
 | `alert` | Something for the bell: a watched station, an emergency, a quiet radio, or one a plugin raised | `id`, `ts`, `kind`, `station`, `text` |
 | `status` | Connections go up or down, transmit is switched | `mycall`, `tx_enabled`, `tx_paused`, `tncs` |
-| `config` | Settings were saved | the settings |
+| `config` | Settings were saved, and after every beacon | None to rely on: read what you need again through `self.ctx` |
 | `object`, `object_deleted`, `bulletin_deleted` | Your own objects and bulletins change | the object or bulletin, or its `id` |
 
 An event repeats when the thing it describes changes. A `message` event comes again when the
 message is acknowledged or a second radio hears it, and a `bulletin` event each time it is heard.
 To act once, ask `self.first_time(kind, id)`: it is true the first time and false after.
 
-Times are text in ISO 8601 form, in UTC. `via` holds the ids of the connections involved, such as
-`tnc1,is1`; `self.ctx.connection_names(via)` turns it into the names you gave them.
+Times are text in ISO 8601 form, in UTC; `parse_time` makes a `datetime` of one. `via` holds the
+ids of the connections involved, such as `tnc1,is1`; `self.ctx.connection_names(via)` turns it
+into the names you gave them.
+
+The `config` event says only that something may have changed: it comes when settings are saved,
+and also after every beacon (the page shows when the last one went out). Ask `self.ctx` again for
+what the plugin uses (`watch_calls()`, `my_position()`, `connections()` and so on) instead of
+reading the event, and act only on what is different from before.
 
 ### What the app gives a plugin
 
-| | |
+A plugin gets at the app in two ways: through `self.ctx`, and through the names it imports from
+`app.plugins`. Two more things sit on the plugin itself: `self.log`, a logger whose lines appear
+in `docker compose logs web`, and `self.first_time(kind, id)`, true once per `(kind, id)`.
+
+- **Times** the app hands out are `datetime` values in UTC that carry their zone. A time you pass
+  in without a zone is taken as UTC.
+- **A stretch of time** runs from `start` up to, not including, `end`. Where `end` can be left
+  out, the stretch runs to now.
+- **One name for many:** where a call takes a collection of names or ids, a single one given as a
+  string is taken as that one name.
+- **Records:** some calls hand back a small record such as `Connection`. They are listed
+  [below](#records). Read a record by attribute (`c.name`), never by position.
+
+#### Settings
+
+| Call | What it gives |
 |---|---|
 | `self.ctx.setting("key", "default")` | The plugin's setting: the variable `<NAME>_<KEY>` from `.env`. |
 | `self.ctx.flag("key", False)` | The same, read as on or off (`true`, `yes`, `on`, `1`). |
-| `await self.ctx.send_message(to, text)` | Sends an APRS message as the Messages page does: queued, retried, split when long. Returns the queued messages. Raises `TxDisabled` while transmit is off and `AprsError` for text that can't be sent. |
-| `await self.ctx.alert(station, text, detail="")` | Puts an alert on the bell. `station` is the callsign a click on it opens. Its kind is the plugin's name; other plugins see it as an `alert` event, which is how the Telegram bridge posts it. `text` is cut at 255 characters; `detail` is a longer version that rides along in the event (the Telegram bridge posts it instead of `text`) and is not kept. |
-| `await self.ctx.add_aprsis_filter(terms)` | Asks the APRS-IS connections for more than their usual area, in [APRS-IS filter](https://www.aprs-is.net/javAPRSFilter.aspx) terms such as `b/W1AW-11`. It replaces what the plugin asked for before, and the connections log in again when it changes. |
-| `await self.ctx.find_stations("W1AW*")` | The stations and objects the app knows whose name or sender matches, in the shape of the `station` event. |
-| `await self.ctx.set_quiet(call, how)` | Mutes a callsign (`"mute"`), blocks it (`"block"`) or takes it off both lists (`"none"`), as the buttons on a conversation do. |
-| `self.ctx.is_muted(call)` | Whether the operator has muted or blocked that callsign. A plugin that passes messages on should leave those out; the Telegram bridge does. |
+
+#### Your station now
+
+Plain calls, not awaited. They read what the app holds in memory and are fine on every packet.
+
+| Call | What it gives |
+|---|---|
 | `self.ctx.mycall` | The station's callsign. |
-| `self.ctx.connection_names(via)` | Connection ids as their names. |
-| `self.log` | A logger; its lines appear in `docker compose logs web`. |
-| `self.first_time(kind, id)` | True once per `(kind, id)`. |
-| `self.ctx.station` | The running station itself, for anything else. This is the app's inside, and it can change between versions. |
+| `self.ctx.my_position()` | `(latitude, longitude)` as set in Settings, or `None` when no position is set. It can change while the app runs, so ask each time. |
+| `self.ctx.transmit_state()` | `"on"`, `"paused"` (the transmit switch in the header is off) or `"off"` (no callsign is set). When both apply it is `"paused"`. |
+| `self.ctx.connections()` | A `Connection` for every configured connection, in the operator's order: whether it is a radio, switched on, connected, and since when. |
+| `self.ctx.radios()` | `{id: name}` of the radio connections that are switched on. APRS-IS is never in it. |
+| `self.ctx.connection_names(via)` | Connection ids such as `tnc1,is1` as their names. |
+| `self.ctx.warnings()` | The trouble the app shows in its header now (a radio gone quiet, nobody repeating you), as texts. Empty when all is well. |
+| `self.ctx.watch_calls()` | The watch list from Settings: upper-case patterns (`*` is a wildcard) in the order written. |
+| `self.ctx.mute_calls()`, `self.ctx.block_calls()` | The muted and the blocked senders, in the same form. |
+| `self.ctx.is_muted(call)` | Whether the operator has muted or blocked that callsign. A plugin that passes messages on should leave those out; the Telegram bridge does. |
+
+#### What was heard
+
+Awaited: these ask the database. Use them when something needs to be known (at start, on a
+timer, when an alert is due), not on every packet.
+
+| Call | What it gives |
+|---|---|
+| `await self.ctx.heard_between(conn, start, end=None)` | A `HeardSummary` of what the connection with the id `conn` received from other stations: packets, senders, and the senders heard directly. This station's own packets are not counted. At most 7 days at a time; more raises `ValueError`. |
+| `await self.ctx.heard_log(calls=None, *, months=2, min_relayed=0, limit=200)` | The heard log as a list of `HeardEntry`, one per transmitter other than this station, most relayed first. `months` counts calendar months including this one; `0` is everything kept. With `calls`, only those callsigns and no limit. Radios that are switched on only, and up to about two minutes behind. `limit` goes up to 1000. |
+| `async for batch in self.ctx.packet_log(since, *, connections=None, after_id=0, chunk=2000, duplicates=False)` | The received packets from `since` on, as lists of `LoggedPacket` in the order they were logged. The second copy of a packet two connections heard is left out unless `duplicates=True`. `after_id` carries on after a packet already read. `chunk` is 100 to 5000. Do heavy work on a batch in `asyncio.to_thread`. |
+| `await self.ctx.packet_counts(start, end=None)` | A `PacketCounts`: packets received from other stations, different senders, packets this station sent, and the first two by connection. For a report now and then. At most 7 days at a time; more raises `ValueError`. |
+| `await self.ctx.log_range(connections=None)` | A `LogRange`: when the oldest and the newest received packet still in the log were heard, for those connection ids or for all. |
+| `await self.ctx.positions(names)` | `{name: (latitude, longitude)}` for those of the given exact names (stations, objects, items) the app has a position for. |
+| `await self.ctx.new_stations(start, end=None, limit=1000)` | The names of the stations (not objects or items) first heard in that time, newest first. Without `end`, all from `start` on. `limit` can be raised as far as 50,000. |
+| `await self.ctx.find_stations("W1AW*")` | The stations and objects the app knows whose name or sender matches a pattern (`*` stands for anything, capitals do not matter), as dictionaries in the shape of the `station` event. With no pattern, all of them. |
+| `await self.ctx.add_aprsis_filter(terms)` | Asks the APRS-IS connections for more than their usual area, in [APRS-IS filter](https://www.aprs-is.net/javAPRSFilter.aspx) terms such as `b/W1AW-11`. It replaces what the plugin asked for before, and the connections log in again when it changes. |
+
+#### Messages and alerts
+
+Awaited as well.
+
+| Call | What it gives |
+|---|---|
+| `await self.ctx.send_message(to, text)` | Sends an APRS message as the Messages page does: queued, retried, split when long. Returns the queued messages in the shape of the `message` event. Raises `TxDisabled` while transmit is paused or no callsign is set, and `AprsError` for empty text or an addressee that is not 1 to 9 letters, digits or hyphens (what the Messages page accepts); nothing is queued then. A connection that is down raises nothing: the message waits and is tried again. |
+| `await self.ctx.alert(station, text, kind="", detail="")` | Puts an alert on the bell. `station` is the callsign a click on it opens. `kind` is a short label (12 characters at most), the plugin's name unless given; pass `detail` by name, since the third argument is `kind`. The alert's kind is what `TELEGRAM_ALERTS` and the bell's icons go by; other plugins see it as an `alert` event, which is how the Telegram bridge posts it. `text` is cut at 255 characters; `detail` is a longer version that rides along in the event (the Telegram bridge posts it instead of `text`) and is not kept. |
+| `await self.ctx.message_counts(start=None, end=None)` | A `MessageCounts`: messages to and from this station in that time (no `start`: all that are kept), the sent ones never acknowledged, and the incoming ones unread right now. |
+| `await self.ctx.recent_contacts(limit=6, *, incoming_only=False)` | The callsigns messages were last exchanged with, newest first, 50 at most. With `incoming_only=True`, only stations that wrote to this one. Never this station itself or a message group. |
+| `await self.ctx.alert_counts(start, end=None)` | `{kind: how many}` alerts raised in that time, most frequent first, the plugin's own included. The operator can clear alerts at any time, so this is for a report, not for a plugin's memory. |
+| `await self.ctx.set_quiet(call, how)` | Mutes a callsign (`"mute"`), blocks it (`"block"`) or takes it off both lists (`"none"`), as the buttons on a conversation do. |
+
+#### Remembering
+
+`self.ctx.store` keeps a few values of the plugin's own in the database, so they are still there
+after a restart.
+
+| Call | What it gives |
+|---|---|
+| `await self.ctx.store.set("key", value)` | Remembers a value. It is saved by the time the call returns. Raises `StoreError` (a `ValueError`) and writes nothing for a bad key, a value JSON cannot hold, or one over a limit. |
+| `await self.ctx.store.get("key", default=None)` | Gives the value back, also after a restart; `default` when there is none. |
+| `await self.ctx.store.delete("key")` | Forgets it. |
+| `await self.ctx.store.keys()` | The plugin's keys, sorted. |
+
+- **Keys** are 1 to 64 characters: letters, digits and `_ . : -`, starting with a letter or a
+  digit. Every plugin has keys of its own, and no call reaches another plugin's. A plugin in
+  `plugins/` that replaces a built-in one of the same name gets that one's values.
+- **Values** are what JSON holds: text, numbers, `True` and `False`, `None`, lists, and dicts
+  whose keys are text. Anything else is refused, a `datetime`, a set, bytes, NaN and a dict key
+  that is not text among them: store a time as `.isoformat()` and read it with `parse_time()`,
+  and write a number that is a key as text. `get` hands back a new copy every time, in
+  the shape a restart gives it: a tuple comes back as a list. Check that shape before trusting
+  it; an older version of your plugin may have stored something else.
+- **Limits:** 100 keys per plugin, 65,536 characters per value (as JSON text), and 1,048,576
+  characters for all of one plugin's values together.
+- **Save when something worth keeping changes, never for every packet.** A `set` with a new
+  value is a write to the database; a `set` with the value the key already has costs nothing.
+  More than 60 writes in a minute are logged as a warning.
+- **`status()` cannot read the store,** because it is not awaited. Load what you need in
+  `start()`, keep the working copy in an attribute, and show that.
+- **No secrets.** The store is in the database and in every backup of it. Tokens and passwords
+  stay in `.env`.
+- **Nothing is cleared for you.** The values of a plugin that is switched off or removed stay,
+  in case it comes back. To clear them, stop the app with `docker compose stop web` (a running
+  app reads a plugin's values once and does not see a change made by hand), run this, and start
+  it again:
+
+  ```bash
+  docker compose exec db psql -U postgres -d app_db -c "DELETE FROM plugin_data WHERE plugin = '<name>'"
+  ```
+
+#### Helpers to import from `app.plugins`
+
+Plain functions with nothing to await: fine on every packet, and inside `asyncio.to_thread`.
+
+- `parse_packet(source, dest, path, info)` reads a packet from the four fields a `packet` event
+  or a `LoggedPacket` carries, and hands back a `ParsedPacket`. It never raises: a packet that
+  cannot be read has `error` set.
+- `read_path(source, path)` reads a path into a `PathInfo`: whether this copy came by radio, who
+  relayed it, and whose transmission the receiver picked up. `by_radio` means this copy shows a
+  radio hop, not that your radio heard it: a copy from APRS-IS that an iGate took off the air
+  has it too. So test the connection as well: `p["via"] in self.ctx.radios()`.
+- `distance_km(lat1, lon1, lat2, lon2)` is the distance in km along the surface of the earth.
+  `KM_PER_MILE` is 1.609344.
+- `format_distance(km, units="mi")` gives `"12 mi"`, or `"19 km"` with `units="km"`.
+- `format_span(gap)` says a `timedelta` as `"35 min"`, `"3 h 20 min"` or `"4 days"`.
+- `split_message(text)` gives the pieces a long text would be sent as, each at most
+  `MAX_MESSAGE_TEXT` (67) characters; `len()` of it is how many messages the text takes.
+- `parse_time(value)` makes a `datetime` of the ISO text that events carry and that a plugin
+  puts in its store, or `None` when it is not a time. Text without a zone is taken as UTC.
+- `PluginError` is what `start()` raises to stay off, `TxDisabled` and `AprsError` are what
+  `send_message` raises, and `StoreError` is what the store raises.
+- `PluginContext`, `PluginStore` and the records below are there for type annotations.
+- `API_VERSION` is the [version](#versions) of all this.
+
+#### Records
+
+| Record | Fields |
+|---|---|
+| `Connection` | `id`, `name`, `radio` (true for a TNC, false for APRS-IS), `enabled`, `connected`, `connected_since` (`None` while not connected), `warning` (the app's own quiet-radio warning for it, or `None`) |
+| `HeardSummary` | `packets` (that connection's own copy of each), `stations` (the senders, in upper case), `direct` (those heard straight from the sender, with no digipeater) |
+| `HeardEntry` | `call`, `direct` (its own packets, heard straight from it), `relayed` (other stations' packets it repeated to you), `last_heard` |
+| `LoggedPacket` | `id`, `ts`, `source`, `dest`, `path`, `info`, `via` (the one connection that received it), `duplicate`: as in the `packet` event, but with the time as a `datetime` |
+| `PacketCounts` | `packets` (received from other stations, each connection's copy counted), `stations`, `sent`, `by_connection` (a `ConnectionCount` by connection id, in the operator's order, connections that are no longer configured last) |
+| `ConnectionCount` | `packets`, `stations` |
+| `LogRange` | `oldest`, `newest`: both `None` when the log is empty |
+| `MessageCounts` | `received`, `sent`, `unacknowledged`, `unread` |
+| `ParsedPacket` | `source`, `dest`, `type` (`"position"`, `"object"`, `"message"`, `"weather"`, `"status"` and so on), `error` (why it cannot be read, else `None`), `third_party`, `position` (a `Position`, or `None`), `comment`, `name` (of an object or item), `addressee`, `text`, `msgno`, `status`, `weather`, `telemetry` |
+| `Position` | `lat`, `lon`, `symbol_table`, `symbol_code`, `course`, `speed_knots`, `altitude_ft` |
+| `PathInfo` | `by_radio`, `relayed` (a digipeater passed it on), `heard_from` (whose transmission the receiver picked up: the sender or the last digipeater; `None` when the last hop names no station, such as a `WIDE1*` left by a digipeater that does not add its callsign, or when the copy did not come by radio), `direct` (heard straight from the sender), `digipeaters` (the hops that relayed it, in order, as written in the path: every used hop that is not a plain `WIDEn-N` or `TRACEn-N` alias, so a state or tactical name such as `PA2` can be among them), `igate` (for a copy from APRS-IS, the iGate that heard it on the air) |
+
+#### A second example
+
+This one keeps the farthest station your radios have heard directly, across restarts, and shows
+on the Plugins page what each radio heard in the last hour:
+
+```python
+# plugins/reach.py
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+from app.plugins import Plugin, distance_km, format_distance, parse_packet, read_path
+
+
+class Reach(Plugin):
+    name = "reach"
+    title = "Reach"
+    description = "The farthest station heard directly, and what each radio heard lately."
+    internet = ""
+
+    async def start(self):
+        self.best = await self.ctx.store.get("best")    # what an earlier run stored, or None
+        self.hour = {}
+
+    async def run(self):                    # asks the database: on a timer, not per packet
+        while True:
+            await self.count()
+            await asyncio.sleep(600)
+
+    async def count(self):
+        since = datetime.now(UTC) - timedelta(hours=1)
+        hour = {}
+        for conn, name in self.ctx.radios().items():
+            heard = await self.ctx.heard_between(conn, since)
+            hour[f"{name}, last hour"] = (
+                f"{heard.packets} packets, {len(heard.direct)} of {len(heard.stations)} stations direct"
+            )
+        self.hour = hour
+
+    async def on_packet(self, p):           # every packet: plain calls and helpers only
+        home = self.ctx.my_position()
+        if home is None or p["direction"] != "rx" or p["via"] not in self.ctx.radios():
+            return                          # no position set, or not heard by one of your radios
+        if not read_path(p["source"], p["path"]).direct:
+            return                          # it came through a digipeater
+        pkt = parse_packet(p["source"], p["dest"], p["path"], p["info"])
+        if pkt.type != "position" or pkt.position is None or pkt.third_party:
+            return                          # an object's or item's position is not the sender's
+        km = distance_km(*home, pkt.position.lat, pkt.position.lon)
+        if self.best is None or km > self.best["km"]:
+            self.best = {"call": pkt.source, "km": km}
+            await self.ctx.store.set("best", self.best)     # saved when it changes, no more often
+
+    def status(self):
+        best = self.best
+        farthest = f"{best['call']}, {format_distance(best['km'])}" if best else "nobody yet"
+        return {"Farthest heard directly": farthest, **self.hour}
+```
 
 ### Rules of the road
 
@@ -496,7 +697,10 @@ Times are text in ISO 8601 form, in UTC. `via` holds the ids of the connections 
   is still delivered.
 - **Think before transmitting.** Anything a plugin sends goes on the air under your callsign. Never
   answer automated traffic with more traffic, and act on a message once.
-- **Keep secrets out of logs and `status()`.** Read them with `self.ctx.setting()`.
+- **Ask the database when something needs to be known.** The awaited calls of `self.ctx` read
+  the database, and `self.ctx.store` writes to it: at start, on a timer or when something
+  changes, not for every packet. The plain calls and the helpers are free.
+- **Keep secrets out of logs, `status()` and the store.** Read them with `self.ctx.setting()`.
 
 ### Trying a plugin without a radio
 
@@ -507,3 +711,115 @@ point `TELEGRAM_API_URL` at it, then write as a person in the chat with its `/_s
 read what the bot posted from `/_sent`.
 
 The plugin page is also available to programs, as `GET /api/plugins`.
+
+### Older plugins
+
+`self.ctx.station` is not part of the plugin API. It is the app's own running station object,
+kept only so plugins written before API 2 keep working. Anything reached through it (its
+settings object, database sessions, the models, the services) can change or disappear in any
+release without notice, and it hands a plugin the whole database. None of the built-in plugins
+uses it. If what you need is missing from the tables above, ask for it to be added rather than
+reaching in.
+
+A plugin that uses it still runs. The first time it does after a start, one warning goes in the
+log, and the Plugins page marks the plugin as using the app's internals (`"internals": true` in
+`GET /api/plugins`).
+
+Importing from `app.models`, `app.services`, `app.api` or `sqlalchemy` in a plugin is the same
+dependency on internals, though nothing marks it. `app.plugins` is the only supported import
+path. Everything else a plugin could use before API 2 is still there and works as it did: the
+earlier `self.ctx` calls, `self.first_time`, the events and their fields.
+
+### Versions
+
+`API_VERSION`, imported from `app.plugins`, is `(major, minor)`: now `(2, 0)`. The API before
+it, with no store and none of the reads above, counts as 1 and has no `API_VERSION` to import.
+
+Within a major version things are only added: new calls, new keyword arguments with defaults,
+new fields at the end of a record, new keys in the event dictionaries. Nothing is renamed or
+taken away. That is why a record is read by attribute and never by position. Every change is
+listed below, and a test in the app (`tests/plugins/test_api_contract.py`) fails when the shape
+of the API changes, so it cannot change unnoticed. A plugin does not say which version it was
+written for, and nothing is checked when it starts.
+
+### Plugin API changes
+
+**2.0**
+
+New for a plugin:
+
+- Plain calls about the station now: `my_position`, `transmit_state`, `connections`, `radios`,
+  `warnings`, `watch_calls`, `mute_calls`, `block_calls`.
+- Awaited reads of what was heard, and of messages and alerts: `heard_between`, `heard_log`,
+  `packet_log`, `packet_counts`, `log_range`, `positions`, `new_stations`, `message_counts`,
+  `recent_contacts`, `alert_counts`.
+- `self.ctx.store`, which keeps a plugin's values across a restart.
+- The helpers `parse_packet`, `read_path`, `distance_km`, `format_distance`, `format_span`,
+  `split_message` and `parse_time`, the constants `MAX_MESSAGE_TEXT` and `KM_PER_MILE`, and the
+  records, all imported from `app.plugins`. `TxDisabled`, `AprsError`, `StoreError` and
+  `API_VERSION` come from there too.
+
+What a plugin written before 2.0 can notice:
+
+- `send_message` refuses an addressee that is not 1 to 9 letters, digits or hyphens with
+  `AprsError` before anything is queued. It used to queue the message, which then could not be sent.
+- A plugin that uses `self.ctx.station` causes one warning in the log per start and is marked
+  on the Plugins page. `self.ctx.station` can be read as before, and can no longer be assigned
+  to.
+- The `config` event reaches a plugin without the APRS-IS passcodes.
+- `find_stations` finds what it found before, now always in the same order: the order in which
+  the app first stored the stations.
+- The private module `app/plugins/_heard.py` is gone. A copy of the coverage, digest, digiwatch
+  or unusual plugin taken before 2.0 and put in `plugins/` shows "could not be loaded" on the
+  Plugins page; the station is not harmed. What replaces its names: `radios(station)` is
+  `self.ctx.radios()`, `heard_between(station, ...)` is `await self.ctx.heard_between(...)`,
+  `Heard` is `HeardSummary`, `farthest` is `await self.ctx.positions(names)` with
+  `self.ctx.my_position()` and `distance_km`, `distance` is `format_distance`, `span` is
+  `format_span`, and `KM_PER_MILE` is imported from `app.plugins`.
+
+The built-in plugins now use only this API, and five of them remember things across a restart.
+What changed in them:
+
+- **All but the Telegram bridge** keep what decides their alerts in the store. Their counters
+  on the Plugins page still start from 0 after a restart. A stored value that cannot be read
+  never stops a plugin: it logs a line and carries on without it.
+- **Comeback alerts:** a followed callsign that the app itself has forgotten comes back after a
+  restart with its real silence ("is back after ...") where it used to read "heard for the
+  first time, or the first in a long while". Heard again within `COMEBACK_AFTER_HOURS` of the
+  remembered time, it raises no alert. Until then the Plugins page lists it under "Silent now",
+  not "Never heard".
+- **Digipeater watch:** which digipeaters it has announced as silent is remembered across a
+  restart. So one that passed the limit while the app was stopped is announced by the first
+  check after the start; before, it was only shown. So is one announced before, heard again and
+  silent once more while the app was stopped. Started with no radio switched on, it keeps what it
+  had said and announces nothing again later. The heard log is read again five minutes after
+  the start, not an hour after. This station's own callsign is left out of the heard log's
+  answers: listed in `DIGIWATCH_CALLS`, it shows "not heard yet". `DIGIWATCH_TOP` picks 1000
+  at most.
+- **Noise and coverage watch:** a radio that was already hearing less than usual before a
+  restart is not alerted a second time, and still gets its "back to its usual level" alert.
+- **Coverage watch and daily digest:** a packet whose last used hop is the sender's own
+  callsign no longer counts as heard directly. This station's own packets are left out whatever
+  their case. When two stations are exactly equally far, "farthest" names the one later in the
+  alphabet.
+- **Daily digest:** a restart within the 3 hours after the digest was due no longer sends a
+  second one when the alerts were cleared in between. "On the day before" is shown once the
+  oldest received packet in the log is two days old (it was: the oldest packet of any kind).
+  The never-acknowledged and new-station counts stop at the end of the 24 hours. New stations
+  are counted up to 50,000; there was no ceiling. Connections that are no longer configured
+  come last in the per-connection line, by id.
+- **Unusual packets:** `UNUSUAL_MAX_PER_HOUR` holds across a restart; a restart used to start a
+  fresh hour. For a packet heard on a radio, the "repeated N times" check stops counting at a
+  q-construct in the path, which only a crafted packet has there. A packet that makes the
+  parser fail counts as one that cannot be read.
+- **Telegram bridge:** the miles in a `/who` answer can differ by one in rare cases, because
+  the conversion is now exact. A callsign of 10 to 12 characters is refused with the same "Not
+  sent: addressee must be 1-9 characters" before anything is queued, so no message is left on
+  the Messages page.
+
+In the app itself:
+
+- A received packet whose numbers overflow, or that is wrapped in third-party packets hundreds
+  deep, is taken as a packet that cannot be read. It used to raise an error inside the app.
+- A queued message that can never be sent, such as one with an addressee that is too long, is
+  marked as failed. It used to stop the messages, beacons and checks that came after it.

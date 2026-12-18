@@ -233,6 +233,8 @@ const PLUGIN_INTERNET = {
   none: '<span class="pill ok" title="This plugin works on a station with no internet connection">📻 no internet needed</span>',
   unknown: '<span class="pill bad" title="This plugin does not say whether it uses the internet, so it is not started">❔ internet use not stated</span>',
 };
+// A plugin that reaches past the plugin API (ctx.station) says so by being marked.
+const PLUGIN_INTERNALS = '<span class="pill warn" title="This plugin uses the app\'s internals (ctx.station), which are not part of the plugin API: an update of the app can break it. See docs/plugins.md">⚠ uses app internals</span>';
 async function loadPlugins() {
   let data;
   try { data = await api("/api/plugins"); } catch { return; }
@@ -246,7 +248,7 @@ async function loadPlugins() {
     const how = p.state === "off" ? `<div class="muted">Add <code>${esc(p.name)}</code> to <code>PLUGINS=</code> in <code>.env</code> to switch it on.</div>` : "";
     const net = PLUGIN_INTERNET[p.internet] || "";
     return `<div class="plugin">
-      <div class="plugin-head"><b>${esc(p.title)}</b> <code>${esc(p.name)}</code> ${PLUGIN_STATE[p.state] || ""} ${net}
+      <div class="plugin-head"><b>${esc(p.title)}</b> <code>${esc(p.name)}</code> ${PLUGIN_STATE[p.state] || ""} ${net} ${p.internals ? PLUGIN_INTERNALS : ""}
         <span class="small muted">${esc(p.source)}</span></div>
       ${p.description ? `<div class="small">${esc(p.description)}</div>` : ""}
       ${p.internet_note ? `<div class="small muted">🌐 ${esc(p.internet_note)}</div>` : ""}

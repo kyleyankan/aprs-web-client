@@ -1393,6 +1393,14 @@ class AprsStation:
                 except (TncNotConnected, TxDisabled):
                     msg.next_try = now + timedelta(seconds=5)
                     continue
+                except aprs.AprsError as exc:
+                    # It can never be sent (an addressee that is too long, say).  Give up on
+                    # this one, so the messages and beacons after it still go out.
+                    log.warning("Message %s to %s cannot be sent: %s", msg.id, msg.addressee, exc)
+                    msg.status = "failed"
+                    msg.next_try = None
+                    changed.append(msg)
+                    continue
                 msg.tries += 1
                 if msg.msgno is None:  # group message: sent once, done
                     msg.status = "sent"

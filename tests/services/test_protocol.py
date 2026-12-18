@@ -172,6 +172,32 @@ def test_garbage_is_not_fatal() -> None:
         assert pkt.position is None
 
 
+def test_a_character_far_outside_a_fields_range_is_not_fatal() -> None:
+    """Whatever is received, parse() hands back a packet: the station reads every packet with
+    it.  Read as numbers, these characters are too large for the arithmetic of their field."""
+    high = "\u4e2d"
+    for info in [
+        f"=/5L!!<*e7>7{high}[",  # compressed position: the speed
+        f"@092345z/5L!!<*e7>7{high}[",  # the same behind a timestamp
+        f";LEADER   *092345z/5L!!<*e7>7{high}[",  # ... in an object
+        f")AID #2!/5L!!<*e7>7{high}[",  # ... in an item
+        f"}}W1AW>APRS,TCPIP,N0CALL-10*:=/5L!!<*e7>7{high}[",  # ... inside a third-party packet
+        f"!4903.50N/07201.75W-PHG5{high}32",  # the antenna height
+        f"!4903.50N/07201.75W-PHG5{chr(0x10FFFF)}32",
+    ]:
+        pkt = p(info)
+        assert (pkt.type, pkt.position) == ("unknown", None), info
+        assert pkt.error, info
+    # Not at the start of the packet, where a position is only looked for: it is plain text.
+    late = p(f"HELLO !/5L!!<*e7>7{high}[")
+    assert (late.type, late.position, late.error) == ("other", None, None)
+    # A third-party packet wrapped in itself more often than Python goes deep.
+    nested = p("}W1AW>APRS,TCPIP,N0CALL-10*:" * 2000 + ">status")
+    assert (nested.type, nested.position) == ("unknown", None) and nested.error
+    # The same characters where they are in range are read as before.
+    assert p("=/5L!!<*e7>7P[").position is not None
+
+
 def test_encoders() -> None:
     assert aprs.format_lat(49.058333) == "4903.50N"
     assert aprs.format_lon(-72.029167) == "07201.75W"

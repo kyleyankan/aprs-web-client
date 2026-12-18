@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import socket
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -29,11 +30,11 @@ class Bridge:
     def posted(self) -> list[str]:
         return [m["text"] for m in self.fake.sent]
 
-    async def until_posted(self, count: int) -> list[dict[str, Any]]:
+    async def until_posted(self, count: int, wait: float = 5) -> list[dict[str, Any]]:
         async def enough() -> bool:
             return len(self.fake.sent) >= count
 
-        await eventually(enough)
+        await eventually(enough, wait)
         return self.fake.sent
 
     async def plugin(self) -> dict[str, Any]:
@@ -136,8 +137,10 @@ async def test_msg_command_and_no_ack(start: Start) -> None:
         tx = await b.stub.next_tx()
         assert (tx.addressee, tx.text) == ("W3XYZ-9", "Meet at the EOC")
         assert (await b.until_posted(1))[0]["text"] == "📡 To W3XYZ-9: sending…"
-        # Nobody acknowledges: after the retries the chat hears about that too.
-        sent = await b.until_posted(2)
+        # Nobody acknowledges: after the retries the chat hears about that too.  The second try
+        # is due after 1 s and giving up 2 s after it, but each waits for the station's next
+        # 2 s tick, so this can take a little over 6 s.
+        sent = await b.until_posted(2, wait=15)
         assert (
             sent[1]["text"] == "✗ No acknowledgement from W3XYZ-9 after 2 tries."
             and sent[1]["reply_to"] == asked
@@ -503,4 +506,109 @@ async def test_a_command_without_its_callsign_or_text_is_answered_with_a_questio
         # Someone else's reply to a question is not an answer to it.
         q = await say("/msg")
         b.fake.say(CHAT, "W3OK hijacked", reply_to=q["message_id"], user_id=8)
+        await b.nothing_transmitted()
+
+
+async def test_a_callsign_too_long_for_an_aprs_message_is_refused(start: Start) -> None:
+    """The bridge takes a callsign of up to nine characters plus an SSID, but an APRS message
+    can be addressed to nine characters in all."""
+    async with start() as b:
+
+        async def reply_to(text: str, **how: Any) -> str:
+            before = len(b.fake.sent)
+            b.fake.say(CHAT, text, **how)
+            return str((await b.until_posted(before + 1))[before]["text"])
+
+        assert await reply_to("/msg w1awxyz-10 hello") == "Not sent: addressee must be 1-9 characters"
+        await b.nothing_transmitted()
+        # Nothing was queued either, so nothing is left behind to be tried later.
+        assert (await b.client.get("/api/messages")).json() == []
+        assert (await b.plugin())["status"]["Sent over APRS"] == 0
+
+        # The same through /to: every plain message to it is refused.
+        private = {"chat_type": "private"}
+        await reply_to("/to w1awxyz-10", **private)
+        said = await reply_to("hello again", **private)
+        assert said == "Not sent: addressee must be 1-9 characters"
+        await b.nothing_transmitted()
+        assert (await b.client.get("/api/messages")).json() == []
+
+        # Nine characters go out, and the refusals have not stopped the station sending.
+        assert await reply_to("/msg w1awxy-10 hello") == "📡 To W1AWXY-10: sending…"
+        tx = await b.stub.next_tx()
+        assert (tx.addressee, tx.text) == ("W1AWXY-10", "hello")
+        state = await b.plugin()
+        assert state["status"]["Sent over APRS"] == 1 and state["errors"] == 0
+
+
+async def test_status_and_who_say_how_the_station_is_set_up_now(start: Start) -> None:
+    async with start() as b:
+
+        async def reply_to(text: str, **how: Any) -> str:
+            before = len(b.fake.sent)
+            b.fake.say(CHAT, text, **how)
+            return str((await b.until_posted(before + 1))[before]["text"])
+
+        async def save(**changes: Any) -> None:
+            cfg = (await b.client.get("/api/config")).json() | changes
+            answer = await b.client.put("/api/config", json=cfg)
+            assert answer.status_code == 200, answer.text
+
+        async def switch_tx(on: bool) -> None:
+            assert (await b.client.post("/api/tx", json={"enabled": on})).status_code == 200
+
+        def unused_port() -> int:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        await b.stub.send("W1AW-7", "!4007.40N/07525.93W-Portable")
+
+        async def heard() -> bool:
+            return (await b.client.get("/api/stations/W1AW-7")).status_code == 200
+
+        await eventually(heard)
+        # A second connection that is switched on but has nothing to connect to, and one that
+        # is switched off.
+        radio = (await b.client.get("/api/config")).json()["tncs"][0]
+        internet = {"id": "is1", "kind": "aprsis", "name": "APRS-IS", "host": "127.0.0.1"}
+        spare = {"id": "spare", "name": "Spare radio", "host": "127.0.0.1", "enabled": False}
+        await save(
+            tncs=[radio, internet | {"port": unused_port()}, spare | {"port": unused_port()}],
+            mute_calls="w3loud*\nK9LOUD",
+            block_calls="K9BAD",
+        )
+        private = {"chat_type": "private"}
+        await reply_to("/to w1aw-7", **private)
+        assert (await reply_to("/status", **private)).splitlines() == [
+            "N0TEST-5: transmit on",
+            "TNC: connected",
+            "APRS-IS: NOT connected",
+            "Unread messages: 0",
+            "Muted: W3LOUD*, K9LOUD",
+            "Blocked: K9BAD",
+            "Plain messages here go to W1AW-7",
+        ]
+        # /unmute with no callsign offers both lists.
+        await reply_to("/unmute", **private)
+        assert b.fake.sent[-1]["reply_markup"]["keyboard"] == [
+            [{"text": "W3LOUD*"}, {"text": "K9LOUD"}, {"text": "K9BAD"}]
+        ]
+        assert await reply_to("/cancel", **private) == "Stopped."
+
+        # /who gives the distance once this station has a position of its own.
+        assert await reply_to("/who w1aw") == "W1AW-7: heard just now on TNC, at 40.123, -75.432\n   Portable"
+        await save(beacon_lat=40.0, beacon_lon=-75.0)
+        assert await reply_to("/who w1aw") == (
+            "W1AW-7: heard just now on TNC, at 40.123, -75.432 (24 mi from you)\n   Portable"
+        )
+
+        # The transmit switch, and a station with no callsign set.
+        await switch_tx(False)
+        assert (await reply_to("/status")).splitlines()[0] == "N0TEST-5: transmit paused"
+        await save(mycall="N0CALL")
+        assert (await reply_to("/status")).splitlines()[0] == "N0CALL: transmit paused"
+        await switch_tx(True)
+        assert (await reply_to("/status")).splitlines()[0] == "N0CALL: transmit off (no callsign set)"
+        assert (await reply_to("/msg w1aw hello")).startswith("Not sent: ")
         await b.nothing_transmitted()

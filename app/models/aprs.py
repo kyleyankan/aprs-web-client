@@ -248,3 +248,16 @@ class HeardCell(Base):
     missed: Mapped[int] = mapped_column(Integer, default=0)
     last_heard: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     last_call: Mapped[str | None] = mapped_column(String(16), nullable=True)  # who was heard there last
+
+
+class PluginData(Base):
+    """What a plugin asked the app to remember across restarts (app/plugins/_store.py)."""
+
+    __tablename__ = "plugin_data"
+    __table_args__ = (UniqueConstraint("plugin", "key", name="uq_plugin_data"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    plugin: Mapped[str] = mapped_column(String(32))  # the plugin's name
+    key: Mapped[str] = mapped_column(String(64))
+    value: Mapped[str] = mapped_column(Text)  # json.dumps output
+    updated: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)

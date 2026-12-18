@@ -7,6 +7,9 @@ Traffic follows the clock, so "usual" is always the same time of day, never a da
 A raised noise floor, a failing antenna or a bad feedline all show up this way long before the
 radio goes completely quiet (which the app warns about by itself).
 
+Which radios are low is remembered across a restart: one that is still low afterwards is not
+announced a second time, and it is still said when it is back to usual.
+
 Settings (environment variables):
 
     COVERAGE_WINDOW_HOURS   how many hours are judged at a time (default: 3)
@@ -22,15 +25,20 @@ from __future__ import annotations
 import asyncio
 import re
 import statistics
-import time
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
-from sqlalchemy import func, select
-
-from app.models import Packet
-from app.plugins._heard import Heard, distance, farthest, heard_between, radios, span
-from app.plugins.base import Plugin, PluginError
+from app.plugins import (
+    Connection,
+    HeardSummary,
+    Plugin,
+    PluginError,
+    distance_km,
+    format_distance,
+    format_span,
+    parse_time,
+)
 
 MIN_DAYS = 3  # earlier days to compare with before "usual" means anything
 MAX_DAYS = 7
@@ -66,9 +74,41 @@ class CoveragePlugin(Plugin):
         self.report: dict[str, str] = {}  # connection name -> what the last check found
         self.checked: datetime | None = None
         self.raised = 0
+        await self._remember()
+
+    async def _remember(self) -> None:
+        """Take up the levels that were low when the app stopped, so that a radio that is still
+        low is not announced a second time and one that has recovered is still said to be back."""
+        try:
+            kept = await self.ctx.store.get("low")
+        except Exception:  # whatever is wrong with what is stored must not keep the plugin off
+            self.log.exception("Could not read which radios were low; starting without it")
+            kept = {}
+        if kept is None:
+            return  # nothing was ever stored
+        if not isinstance(kept, dict):
+            self.log.warning("What is stored about low radios cannot be read; starting without it")
+            kept = {}
+        # Stored as "<connection id>|packets" or "<connection id>|direct" -> since when, as text.
+        radios = {c.id for c in self.ctx.connections() if c.radio}
+        for name, since in kept.items():
+            conn, _, what = name.rpartition("|")
+            when = parse_time(since) if isinstance(since, str) else None
+            if conn in radios and what in ("packets", "direct") and when is not None:
+                self.low[(conn, what)] = when
+        await self._save()  # without what could not be read, or belongs to a radio that is gone
+
+    async def _save(self) -> None:
+        """Remember the low levels across a restart.  Costs nothing when nothing changed."""
+        try:
+            await self.ctx.store.set(
+                "low", {f"{conn}|{what}": since.isoformat() for (conn, what), since in self.low.items()}
+            )
+        except Exception:  # the watch goes on without it
+            self.log.exception("Could not save which radios are low")
 
     def _watched(self) -> dict[str, str]:
-        found = radios(self.ctx.station)
+        found = self.ctx.radios()
         if self.only:
             found = {i: n for i, n in found.items() if i.upper() in self.only or n.upper() in self.only}
         return found
@@ -81,45 +121,49 @@ class CoveragePlugin(Plugin):
 
     async def check(self, now: datetime | None = None) -> None:
         now = now or datetime.now(UTC)
-        station = self.ctx.station
-        state = {t["id"]: t for t in station.tnc_status()}
+        state = {c.id: c for c in self.ctx.connections()}
         report: dict[str, str] = {}
         for conn, name in self._watched().items():
-            report[name] = await self._check_radio(conn, name, state.get(conn) or {}, now)
+            report[name] = await self._check_radio(conn, name, state.get(conn), now)
         self.report, self.checked = report, now
 
-    async def _usual(self, conn: str, now: datetime) -> list[Heard]:
+    async def _usual(self, conn: str, now: datetime) -> list[HeardSummary]:
         """What the radio heard in the same hours of each earlier day there is a record of."""
-        station = self.ctx.station
-        async with station.sm() as s:
-            q = select(func.min(Packet.ts)).where(Packet.direction == "rx", Packet.via == conn)
-            first = (await s.execute(q)).scalar_one_or_none()
+        first = (await self.ctx.log_range([conn])).oldest
         if first is None:
             return []
-        first = first if first.tzinfo else first.replace(tzinfo=UTC)
         days = []
         for back in range(1, MAX_DAYS + 1):
             start = now - self.window - timedelta(days=back)
             if start < first:
                 break
-            days.append(await heard_between(station, conn, start, now - timedelta(days=back)))
+            days.append(await self.ctx.heard_between(conn, start, now - timedelta(days=back)))
         return days
 
-    async def _check_radio(self, conn: str, name: str, state: dict[str, Any], now: datetime) -> str:
-        station = self.ctx.station
-        over = f"in the last {span(self.window)}"
-        cur = await heard_between(station, conn, now - self.window, now)
-        far = await farthest(station, cur.direct)
-        reach = f", farthest direct {distance(far[1], self.units)} ({far[0]})" if far else ""
+    async def _farthest(self, calls: Collection[str]) -> tuple[float, str] | None:
+        """How far the farthest of these stations is from this station's own position, in km,
+        and which one it is.  None when this station has no position set, or none of them has
+        one."""
+        home = self.ctx.my_position()
+        if home is None or not calls:
+            return None
+        spots = await self.ctx.positions(calls)
+        return max(((distance_km(*home, *at), call) for call, at in spots.items()), default=None)
+
+    async def _check_radio(self, conn: str, name: str, conn_state: Connection | None, now: datetime) -> str:
+        over = f"in the last {format_span(self.window)}"
+        cur = await self.ctx.heard_between(conn, now - self.window, now)
+        far = await self._farthest(cur.direct)
+        reach = f", farthest direct {format_distance(far[0], self.units)} ({far[1]})" if far else ""
         seen = (
             f"{cur.packets} packets from {len(cur.stations)} stations "
             f"({len(cur.direct)} direct) {over}{reach}"
         )
-        since = state.get("connected_since")
-        if not state.get("connected") or not since:
+        if conn_state is None or not conn_state.connected or conn_state.connected_since is None:
             return f"{seen}; not judged: the radio is not connected"
-        if time.time() - float(since) < self.window.total_seconds():
-            return f"{seen}; not judged yet: connected for less than {span(self.window)}"
+        # By the clock, not by ``now``: how long the radio has really been connected.
+        if datetime.now(UTC) - conn_state.connected_since < self.window:
+            return f"{seen}; not judged yet: connected for less than {format_span(self.window)}"
         days = await self._usual(conn, now)
         if len(days) < MIN_DAYS:
             return f"{seen}; not judged yet: needs {MIN_DAYS} earlier days to compare with, has {len(days)}"
@@ -134,7 +178,7 @@ class CoveragePlugin(Plugin):
             return f"{seen}; {usual}; not judged: too little is usual now to tell"
         pct = 100 * cur.packets / usual_packets
         direct_pct = 100 * len(cur.direct) / usual_direct if usual_direct >= MIN_USUAL_DIRECT else None
-        if state.get("quiet"):
+        if conn_state.warning:
             return f"{seen}; {usual}; the app's own warning for a quiet radio is up"
 
         packets_low = await self._judge(
@@ -175,14 +219,20 @@ class CoveragePlugin(Plugin):
             if pct < self.below + RECOVER_POINTS:
                 return True
             del self.low[key]
-            await self.ctx.alert(name, back_text)
-            self.raised += 1
+            try:
+                await self.ctx.alert(name, back_text)
+                self.raised += 1
+            finally:
+                await self._save()
             return False
         if pct >= self.below:
             return False
         self.low[key] = now
-        await self.ctx.alert(name, low_text)
-        self.raised += 1
+        try:
+            await self.ctx.alert(name, low_text)
+            self.raised += 1
+        finally:
+            await self._save()
         return True
 
     def status(self) -> dict[str, Any]:
@@ -192,6 +242,6 @@ class CoveragePlugin(Plugin):
             out["Watching"] = f"{names}: first check a minute after the app starts" if names else "no radio"
         out["Alerts below"] = f"{self.below:.0f}% of what is usual at the same time of day"
         if self.checked is not None:
-            out["Last checked"] = f"{span(datetime.now(UTC) - self.checked)} ago"
+            out["Last checked"] = f"{format_span(datetime.now(UTC) - self.checked)} ago"
         out["Alerts raised"] = self.raised
         return out

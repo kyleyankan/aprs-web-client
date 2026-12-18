@@ -103,7 +103,10 @@ def parse(source: str, dest: str, path: list[str], info: str) -> AprsPacket:
         return pkt
     try:
         _parse_into(pkt, info)
-    except (AprsError, ValueError, IndexError) as exc:
+    # Never raises, whatever was received.  OverflowError: a character far outside the range a
+    # field allows, read as a number (a compressed speed, a PHG height).  RecursionError: one
+    # third-party packet wrapped in another, hundreds deep.
+    except (AprsError, ValueError, IndexError, OverflowError, RecursionError) as exc:
         pkt.type = "unknown"
         pkt.position = None
         pkt.error = str(exc) or exc.__class__.__name__
@@ -151,7 +154,7 @@ def _parse_into(pkt: AprsPacket, info: str) -> None:
                 pkt.type = "position"
                 _parse_position_body(pkt, info[idx + 1 :])
                 return
-            except (AprsError, ValueError):
+            except (AprsError, ValueError, OverflowError):
                 pkt.type = "unknown"
                 pkt.position = None
         pkt.type = "other"

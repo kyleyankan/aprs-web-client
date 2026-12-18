@@ -176,6 +176,8 @@ class PluginManager:
         is called from the station's own packet handling."""
         if not isinstance(data, dict):
             return
+        if event == "config":
+            data = _without_passcodes(data)
         for entry in self.entries.values():
             if entry.plugin is None:
                 continue
@@ -252,6 +254,8 @@ class PluginManager:
                     "dropped": entry.dropped,
                     "errors": entry.errors,
                     "last_error": entry.last_error,
+                    # True when it reaches into the app through ctx.station, outside the API.
+                    "internals": _uses_internals(entry.plugin),
                     "status": {str(k): v for k, v in details.items()},
                 }
             )
@@ -285,6 +289,21 @@ def internet_use(cls: type[Plugin]) -> tuple[str, str, str]:
             )
         return "none", "", ""
     return ("required" if required else "optional"), note, ""
+
+
+def _uses_internals(plugin: Plugin | None) -> bool:
+    """Has this running plugin used ``ctx.station``?  False for one that is not running."""
+    return bool(getattr(getattr(plugin, "ctx", None), "internals_used", False))
+
+
+def _without_passcodes(data: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a ``config`` event for plugins, with no APRS-IS passcode in it.  The event
+    itself, which the Settings page gets, is left as it is."""
+    tncs = data.get("tncs")
+    if not isinstance(tncs, list):
+        return data
+    kept = [{k: v for k, v in t.items() if k != "passcode"} if isinstance(t, dict) else t for t in tncs]
+    return {**data, "tncs": kept}
 
 
 def _describe(exc: BaseException) -> str:
