@@ -8,3 +8,4 @@ tiles
 *.db
 deploy/migration
 docker-compose.override.yml
+handoff

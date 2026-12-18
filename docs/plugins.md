@@ -435,7 +435,7 @@ class Ping(Plugin):
 
 | Attribute | What it is |
 |---|---|
-| `name` | The plugin's id: what goes in `PLUGINS=`, and the prefix of its settings. Lower-case letters, digits and `_`. |
+| `name` | The plugin's id: what goes in `PLUGINS=`, and the prefix of its settings. Lower-case letters, digits and `_`, starting with a letter, 32 characters at most. Its alerts' kind is the name cut to 12 characters unless `alert()` is given a `kind`. |
 | `title`, `description` | What the Plugins page calls it, and a line about what it does. |
 | `internet` | **Required.** A sentence on what the plugin uses the internet for, or `""` when it uses none. The Plugins page shows the mark and the sentence, so someone running a station with no internet knows what will not work. A plugin that leaves it out is not started, and the page says why. |
 | `internet_required` | Only for a plugin that uses the internet: set it to `False` when the plugin still does part of its job offline; the page then says "uses internet". |
@@ -470,9 +470,16 @@ An event repeats when the thing it describes changes. A `message` event comes ag
 message is acknowledged or a second radio hears it, and a `bulletin` event each time it is heard.
 To act once, ask `self.first_time(kind, id)`: it is true the first time and false after.
 
+Each connection's copy of a received packet comes as its own `packet` event, whose `via` is that one
+connection's id. When a second connection hears the same source and info within 30 seconds, its copy
+has `duplicate: true`: the app logs it but does not act on it again. Skip duplicates to count a
+packet once; keep them to see which radios heard it. A station's `heard_on` is
+`{connection id: time}`, when each connection (APRS-IS included) last heard it, and a `station`
+event also comes when a second connection hears a packet the app already handled.
+
 Times are text in ISO 8601 form, in UTC; `parse_time` makes a `datetime` of one. `via` holds the
 ids of the connections involved, such as `tnc1,is1`; `self.ctx.connection_names(via)` turns it
-into the names you gave them.
+into the names you gave them (on a received `packet`, `via` is a single id).
 
 The `config` event says only that something may have changed: it comes when settings are saved,
 and also after every beacon (the page shows when the last one went out). Ask `self.ctx` again for
@@ -542,7 +549,7 @@ Awaited as well.
 | Call | What it gives |
 |---|---|
 | `await self.ctx.send_message(to, text)` | Sends an APRS message as the Messages page does: queued, retried, split when long. Returns the queued messages in the shape of the `message` event. Raises `TxDisabled` while transmit is paused or no callsign is set, and `AprsError` for empty text or an addressee that is not 1 to 9 letters, digits or hyphens (what the Messages page accepts); nothing is queued then. A connection that is down raises nothing: the message waits and is tried again. |
-| `await self.ctx.alert(station, text, kind="", detail="")` | Puts an alert on the bell. `station` is the callsign a click on it opens. `kind` is a short label (12 characters at most), the plugin's name unless given; pass `detail` by name, since the third argument is `kind`. The alert's kind is what `TELEGRAM_ALERTS` and the bell's icons go by; other plugins see it as an `alert` event, which is how the Telegram bridge posts it. `text` is cut at 255 characters; `detail` is a longer version that rides along in the event (the Telegram bridge posts it instead of `text`) and is not kept. |
+| `await self.ctx.alert(station, text, kind="", detail="")` | Puts an alert on the bell. `station` is the callsign a click on it opens. `kind` is a short label (12 characters at most), the plugin's name unless given; pass `detail` by name, since the third argument is `kind`. Every call raises a new alert, with no cooldown: keep your own (a `time.monotonic()` per station, or a time in the store) so one station does not ring the bell on every packet. The alert's kind is what `TELEGRAM_ALERTS` and the bell's icons go by; other plugins see it as an `alert` event, which is how the Telegram bridge posts it. `text` is cut at 255 characters; `detail` is a longer version that rides along in the event (the Telegram bridge posts it instead of `text`) and is not kept. |
 | `await self.ctx.message_counts(start=None, end=None)` | A `MessageCounts`: messages to and from this station in that time (no `start`: all that are kept), the sent ones never acknowledged, and the incoming ones unread right now. |
 | `await self.ctx.recent_contacts(limit=6, *, incoming_only=False)` | The callsigns messages were last exchanged with, newest first, 50 at most. With `incoming_only=True`, only stations that wrote to this one. Never this station itself or a message group. |
 | `await self.ctx.alert_counts(start, end=None)` | `{kind: how many}` alerts raised in that time, most frequent first, the plugin's own included. The operator can clear alerts at any time, so this is for a report, not for a plugin's memory. |
@@ -704,9 +711,10 @@ class Reach(Plugin):
 
 ### Trying a plugin without a radio
 
-Run a second copy of the app against `scripts/fake_tnc.py`, as in
-[Development](development.md#testing-by-hand-without-transmitting), with your plugin in its
-`plugins/` folder. For the Telegram bridge, `scripts/fake_telegram.py` stands in for Telegram:
+Run a second copy of the app against `scripts/fake_tnc.py`, as in "Trying a whole copy" in
+[Extending the app](extending.md#trying-a-whole-copy), with your plugin in its `plugins/` folder and
+its name in `PLUGINS`. `plugins/` is not in git, so `ruff check .` skips it: check your file by name
+(`ruff check plugins/NAME.py`, `mypy plugins/NAME.py`). For the Telegram bridge, `scripts/fake_telegram.py` stands in for Telegram:
 point `TELEGRAM_API_URL` at it, then write as a person in the chat with its `/_say` address and
 read what the bot posted from `/_sent`.
 

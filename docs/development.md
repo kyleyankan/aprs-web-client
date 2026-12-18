@@ -97,6 +97,9 @@ The API is described at `/docs` on a running instance.
 
 ## Things to keep in mind
 
+To change the app itself (a page, a setting, a route, a table, an alert), read [Extending the app](extending.md): how the pieces fit, a recipe for each, and the traps.
+
+
 - Run a single worker. The process owns the connections to the TNCs; two workers would both transmit.
 - The front end must work offline: no fonts, scripts or styles from other sites.
 - All new Python code is fully type-annotated; `mypy` runs in strict mode.

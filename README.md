@@ -107,6 +107,7 @@ a real TNC on the same port.
 | [API handoff](docs/api-handoff.md) | A briefing for whoever builds the next tool on that API: sample answers, recipes, pitfalls |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems and how to check them |
 | [Development](docs/development.md) | Code layout, tests, migrations |
+| [Extending the app](docs/extending.md) | How the app fits together, and recipes for changing it |
 
 ## Limits to know about
 

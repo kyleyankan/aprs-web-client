@@ -1486,6 +1486,8 @@ function wxCells(w) {
 
 // Small single-series line chart (SVG string). Points: [{t: ms, v: number}].
 // Hover is handled by one delegated listener through data-tip attributes.
+// The tooltip shows data-tip as HTML, so text in it is escaped twice: once for the HTML inside the
+// tooltip and once for the attribute. Telemetry names and units come from the air.
 function miniLine(points, { unit = "", label = "" }) {
   const pts = points.filter((p) => p.v != null && !Number.isNaN(p.v));
   if (pts.length < 2) return "";
@@ -1498,7 +1500,7 @@ function miniLine(points, { unit = "", label = "" }) {
   const fmt = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1)).replace(/\.0$/, "");
   const d = pts.map((p, i) => `${i ? "L" : "M"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
   const bw = (W - padL - 4) / pts.length;
-  const hits = pts.map((p, i) => `<rect class="hit" x="${(x(p.t) - bw / 2).toFixed(1)}" y="0" width="${Math.max(2, bw).toFixed(1)}" height="${H}" fill="transparent" data-tip="${esc(`${label} <strong>${fmt(p.v)}${unit}</strong><br>${new Date(p.t).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}`)}"/>`).join("");
+  const hits = pts.map((p, i) => `<rect class="hit" x="${(x(p.t) - bw / 2).toFixed(1)}" y="0" width="${Math.max(2, bw).toFixed(1)}" height="${H}" fill="transparent" data-tip="${esc(`${esc(label)} <strong>${fmt(p.v)}${esc(unit)}</strong><br>${new Date(p.t).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}`)}"/>`).join("");
   const last = pts.at(-1);
   return `<div class="mini-title"><span>${esc(label)}</span><span>${fmt(lo)}–${fmt(hi)}${esc(unit)}</span></div>
     <div class="mini-chart viz"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(label)}">

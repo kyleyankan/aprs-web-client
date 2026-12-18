@@ -12,3 +12,5 @@ deploy/migration/
 .DS_Store
 .venv/
 docker-compose.override.yml
+# Private notes for whoever works on this next: they name the live server.
+/handoff/
