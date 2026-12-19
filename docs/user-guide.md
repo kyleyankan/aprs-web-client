@@ -16,6 +16,12 @@ The tabs across the top (along the bottom on a phone) are the pages of the app. 
 - **The status dot:** green when your connections are up, amber when one is down or something
   needs a look.
 
+Callsigns and object names in the packet log and inspector, message threads, bulletins, the
+weather and stats tables and the map's station panel are links (dotted underline): click one to
+open that station on the [Stations](#stations) page; the browser's Back button returns. Your own
+callsign, top left, opens yours. Path aliases such as `WIDE1-1`, groups and services are not
+links.
+
 ### When something needs a look
 
 A connection can be up and still not be working. The app checks every five minutes and puts a
@@ -85,7 +91,8 @@ iGate heard.
 | With an arrow | Heard one way only; the arrow points at the station that heard |
 
 Click or hover a station to pick out its own links; its details panel lists each one with the
-count in each direction, the distance and when it last carried a packet.
+count in each direction, the distance and when it last carried a packet. Click a station in that
+list to open it on the Stations page.
 
 Two limits. A digipeater that puts only an alias such as `WIDE1` in the path, not its callsign,
 cannot be identified, so links through it are missing. And this is not signal strength: a link is
@@ -239,21 +246,22 @@ overheard), its bulletins, alerts and newest packets, its other SSIDs and the ob
 The list on the left is searchable (`W1AW*` matches every SSID) and filters by kind and age.
 **Sources** applies to the list and to the messages, bulletins and packets shown. It goes back as
 far as the app keeps things: 7 days of packets, tracks and graphs by default.
-**Details** in the map's station panel opens a station here. See
+**Details** in the map's station panel, or a click on any callsign, opens a station here. See
 [Using the app](using.md#stations).
 
 ## Packets
 
 A live log of everything received and sent. Click a row to inspect it: the decoded fields, the
 radio or software that sent it, each hop of the path and whether it was used, the raw packet, and
-**Show route on map**.
+**Show route on map**. Click a callsign in the row to open that station on the Stations page
+instead.
 
 ## Weather
 
 Every weather station heard, nearest first, with temperature, wind, rain, humidity and pressure.
 The **Units** box picks US or metric, and it also sets miles or kilometres for every distance in
 the app (the same choice is in Settings). Weather alert messages are highlighted at the top. Click
-a station for its 24-hour graphs.
+a station to open it on the Stations page, with its graphs.
 
 ## Stats
 

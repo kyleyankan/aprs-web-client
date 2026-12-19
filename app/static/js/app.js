@@ -4,6 +4,39 @@ import { COMMON_SYMBOLS, symbolHtml, symbolName } from "./symbols.js";
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
+// ----- callsign links: a callsign or object name anywhere on the page opens its Stations page.
+// callLink() makes the button; one click handler (below, in the capture phase so a clickable
+// row around it does not also act) opens it. Use it for a value known to name a station, object
+// or item; for an addressee or path entry that may be an alias, group or service, use
+// callOrText() or pathLinks().
+function callLink(name, label = name) {
+  return `<button type="button" class="link call-link" data-call-link="${esc(name)}" title="Open ${esc(name)} on the Stations page">${esc(label)}</button>`;
+}
+// Generic path aliases, q-constructs and internet markers (as packet_info._ALIAS_RE on the server).
+const PATH_ALIAS_RE = /^(WIDE\d?|TRACE\d?|RELAY|TEMP\d?|ECHO|GATE|NCA|SGATE|RFONLY|NOGATE|NOHOP|TCPIP|TCPXX|Q[A-Z]{2})(-\d{1,2})?$/i;
+// Shaped like an amateur callsign with an optional SSID (W1AW, N0TEST-7, 9M2ABC), not a service
+// name (ANSRVR), group (HOTG), bulletin (BLN1) or alias (WIDE1-1).
+const CALL_RE = /^(?:[A-Z]{1,2}|[0-9][A-Z][A-Z]?|[A-Z][0-9])[0-9][A-Z]{1,4}(?:-(?:1[0-5]|[0-9]))?$/i;
+// ...or a name the app knows as a station (a tactical call such as EOC, or a digipeater's alias-free name).
+const isCallsign = (s) => !!s && !PATH_ALIAS_RE.test(s) && (CALL_RE.test(s) || !!state?.stations?.has(s));
+const callOrText = (s) => (isCallsign(s) ? callLink(s) : esc(s));
+// A comma-separated digipeater path with its callsigns as links. "*" (repeated) is kept as text;
+// the entry after qAC, qAX, qAS or qAZ is an APRS-IS server, not a station.
+function pathLinks(path) {
+  let server = false;
+  return String(path || "").split(",").map((p) => {
+    const call = p.replace(/\*$/, "");
+    const html = !server && isCallsign(call) ? callLink(call, p) : esc(p); // the "*" stays with its call
+    server = /^qA[CXSZ]$/i.test(call);
+    return html;
+  }).join(",");
+}
+// Server-written prose ("via N0TEST-3, W1AW-1", "via internet, gated by W1AW-10") with its
+// callsigns as links; everything else escaped.
+const textCallLinks = (s) => String(s ?? "").split(/([A-Za-z0-9/-]+)/).map((t, i) => (i % 2 && isCallsign(t) ? callLink(t) : esc(t))).join("");
+// The packet inspector's hops: the entry after qAC, qAX, qAS or qAZ is an APRS-IS server.
+const isServerHop = (hops, i) => i > 0 && /^qA[CXSZ]$/i.test(hops[i - 1]?.call || "");
+
 const state = {
   status: null,
   stations: new Map(),
@@ -361,6 +394,8 @@ function renderStatus() {
   const s = state.status;
   if (!s) return;
   $("#mycall").textContent = s.mycall;
+  if (/^(N0CALL|NOCALL)$/i.test(s.mycall || "")) { delete $("#mycall").dataset.callLink; $("#mycall").removeAttribute("title"); }
+  else { $("#mycall").dataset.callLink = s.mycall; $("#mycall").title = `Open ${s.mycall} on the Stations page`; }
   document.title = `APRS · ${s.mycall}`;
   const el = $("#tnc-status");
   el.classList.toggle("up", s.tnc_connected);
@@ -528,7 +563,7 @@ function renderStationList() {
       ${symbolHtml(st.symbol_table, st.symbol_code)}
       <div class="grow">
         <div class="name">${esc(st.name)}${st.kind !== "station" ? ` <span class="pill">${st.local ? "mine" : st.kind}</span>` : ""}${!st.alive ? ' <span class="pill bad">killed</span>' : ""}</div>
-        <div class="meta">${esc((st.weather && wxSummary(st.weather)) || st.comment || st.status || (st.kind !== "station" ? `by ${st.source}` : ""))}</div>
+        <div class="meta">${(st.weather && esc(wxSummary(st.weather))) || esc(st.comment || st.status) || (st.kind !== "station" ? `by ${callLink(st.source)}` : "")}</div>
       </div>
       <span class="age">${ago(st.last_heard)}</span>
     </li>`).join("");
@@ -588,7 +623,7 @@ function linksHtml(name, list) {
     const other = l.a === name ? l.b : l.a;
     const out = l.a === name ? l.a_to_b : l.b_to_a, back = l.a === name ? l.b_to_a : l.a_to_b;
     const dir = out && back ? `heard both ways (${out} out, ${back} back)` : out ? `${esc(other)} heard it ${out}×` : `it heard ${esc(other)} ${back}×`;
-    return `<div class="link-row"><span class="swatch" style="background:${LINK_COLORS[l.health]}"></span><button class="link" data-station="${esc(other)}">${esc(other)}</button>
+    return `<div class="link-row"><span class="swatch" style="background:${LINK_COLORS[l.health]}"></span>${callLink(other)}
       <span class="small muted">${l.health} · ${dir}${l.km != null ? ` · ${fmtDist(l.km)}` : ""} · last ${ago(l.last_heard)} ago</span></div>`;
   }).join("");
   return rows + (list.length > 12 ? `<div class="small muted">and ${list.length - 12} more</div>` : "");
@@ -597,7 +632,7 @@ function linksHtml(name, list) {
 // What the map's station panel and the Stations page both show about a station: [label, html].
 function stationRows(st) {
   const rows = [];
-  rows.push(["Type", `${st.kind}${st.kind !== "station" ? ` by ${esc(st.source)}` : ""} · ${esc(symbolName(st.symbol_table, st.symbol_code))}`]);
+  rows.push(["Type", `${st.kind}${st.kind !== "station" ? ` by ${callLink(st.source)}` : ""} · ${esc(symbolName(st.symbol_table, st.symbol_code))}`]);
   if (st.lat != null) rows.push(["Position", `${fmtCoord(st.lat, st.lon)}<br><span class="mono">${maidenhead(st.lat, st.lon)}</span>`]);
   if (st.speed_knots != null && (st.speed_knots > 0 || st.course)) {
     rows.push(["Motion", `${Math.round(st.speed_knots * 1.15078)} mph / ${Math.round(st.speed_knots * 1.852)} km/h${st.course ? ` @ ${st.course}°` : ""}`]);
@@ -606,7 +641,7 @@ function stationRows(st) {
   if (st.comment) rows.push(["Comment", esc(st.comment)]);
   if (st.area) rows.push([st.area.format === "storm" ? "Storm" : "Area", areaText(st.area)]);
   if (st.status) rows.push(["Status", esc(st.status)]);
-  if (st.path) rows.push(["Path", `<span class="mono">${esc(st.path)}</span>`]);
+  if (st.path) rows.push(["Path", `<span class="mono">${pathLinks(st.path)}</span>`]);
   if (st.device) rows.push(["Device", esc(st.device)]);
   const myLinks = (state.links || []).filter((l) => l.a === st.name || l.b === st.name);
   if (myLinks.length) rows.push(["Radio links", linksHtml(st.name, myLinks)]);
@@ -623,7 +658,7 @@ function renderStationDetail() {
   const rows = stationRows(st);
   const msgTarget = st.kind === "station" ? st.name : st.source;
   el.innerHTML = `
-    <h3>${symbolHtml(st.symbol_table, st.symbol_code)} ${esc(st.name)}</h3>
+    <h3>${symbolHtml(st.symbol_table, st.symbol_code)} ${callLink(st.name)}</h3>
     <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
     <div class="actions">
       <button data-act="msg">✉️ Message ${esc(msgTarget)}</button>
@@ -645,7 +680,7 @@ function renderStationDetail() {
     loadStationPackets(st.name);
   }
   el.querySelector("[data-act=msg]").onclick = () => { openConversation(msgTarget); showView("messages"); };
-  el.querySelector("[data-act=details]").onclick = () => { showView("stations"); stpSelect(st.name); };  // stpSelect cancels stpShow's refresh
+  el.querySelector("[data-act=details]").onclick = () => openStationPage(st.name);
   el.querySelector("[data-act=close]").onclick = () => { state.selected = null; map.setSelected(null); renderStationList(); };
   const hideBtn = el.querySelector("[data-act=hide]");
   if (hideBtn) hideBtn.onclick = () => { state.selected = null; map.setSelected(null); addHideRule(st.name); };
@@ -861,7 +896,7 @@ function renderThread() {
   const isOvh = c?.ovh;
   const st = state.stations.get(key);
   const isGroup = msgGroups().includes(key);
-  head.innerHTML = `<button type="button" class="link back-btn" data-back>‹ Back</button>${st ? symbolHtml(st.symbol_table, st.symbol_code) : ""} ${esc(key)} ${isGroup ? '<span class="pill">group · no acks</span>' : ""} ${st ? `<span class="muted small">heard ${ago(st.last_heard)} ago</span>` : ""}`;
+  head.innerHTML = `<button type="button" class="link back-btn" data-back>‹ Back</button>${st ? symbolHtml(st.symbol_table, st.symbol_code) : ""} ${isOvh && key.includes(">") ? key.split(">").map((c) => callOrText(c)).join(" → ") : st || isCallsign(key) ? callLink(key) : esc(key)} ${isGroup ? '<span class="pill">group · no acks</span>' : ""} ${st ? `<span class="muted small">heard ${ago(st.last_heard)} ago</span>` : ""}`;
   if (!isOvh && !isGroup && key !== state.cfg?.mycall) {
     const quiet = isBlocked(key) ? "blocked" : isMuted(key) ? "muted" : "";
     head.insertAdjacentHTML("beforeend", `<span class="quiet-ctl">${quiet ? `<span class="pill">${quiet}</span>` : ""}
@@ -890,7 +925,7 @@ function renderThread() {
       ? ` <button class="link small stop-retry" data-cancel="${m.id}" title="Stop retrying this message">stop</button>` : "";
     const on = viaNote(m.via, m.direction === "out" ? "sent on" : "heard on");
     return `${sep}<div class="bubble ${cls}">
-      ${m.direction === "ovh" ? `<div class="from">${esc(m.source)} → ${esc(m.addressee)}</div>` : isGroup && m.direction === "in" ? `<div class="from">${esc(m.source)}</div>` : ""}
+      ${m.direction === "ovh" ? `<div class="from">${callLink(m.source)} → ${callOrText(m.addressee)}</div>` : isGroup && m.direction === "in" ? `<div class="from">${callLink(m.source)}</div>` : ""}
       <div>${esc(m.text)}</div>
       <div class="when">${fmtTime(m.ts)}${m.direction === "out" && m.path != null ? ` · ${esc(pathLabel(m.path))}` : ""}${on ? ` · ${esc(on)}` : ""} ${status}${stop}${resend}</div></div>`;
   }).join("") || '<div class="empty" style="align-self:center">No messages yet. Say hello!</div>';
@@ -1185,7 +1220,7 @@ function renderBulletins() {
     <thead><tr><th>ID</th><th>From</th><th>Text</th><th>Heard</th></tr></thead>
     <tbody>${rows.sort((a, b) => a.bln_id.localeCompare(b.bln_id) || new Date(b.last_heard) - new Date(a.last_heard)).map((b) => `
       <tr><td class="mono">BLN${esc(b.bln_id)}${esc(b.group)}</td>
-      <td><button class="link" data-call="${esc(b.source)}">${esc(b.source)}</button></td>
+      <td>${callLink(b.source)} <button type="button" class="link small" data-call="${esc(b.source)}" title="Message ${esc(b.source)}">✉️</button></td>
       <td>${esc(b.text)}</td>
       <td class="small muted" title="first ${fmtDateTime(b.first_heard)}">${ago(b.last_heard)} ago${b.heard_count > 1 ? ` ×${b.heard_count}` : ""}${viaNote(b.via, "on") ? `<div>${esc(viaNote(b.via, "on"))}</div>` : ""}</td></tr>`).join("")}
     </tbody></table>` : '<div class="empty">Nothing heard.</div>';
@@ -1421,7 +1456,7 @@ function renderObjects() {
     <thead><tr><th></th><th>Name</th><th>Position</th><th>Beacon</th><th></th></tr></thead>
     <tbody>${list.map((o) => `<tr>
       <td>${symbolHtml(o.symbol_table, o.symbol_code)}</td>
-      <td><strong>${esc(o.name)}</strong><div class="small muted">${esc(o.comment)}</div></td>
+      <td><strong>${callLink(o.name)}</strong><div class="small muted">${esc(o.comment)}</div></td>
       <td class="small mono">${fmtCoord(o.lat, o.lon)}<br>${maidenhead(o.lat, o.lon)}</td>
       <td class="small">${o.killed ? (o.active ? '<span class="pill warn">killing…</span>' : '<span class="pill bad">killed</span>')
         : o.active ? `<span class="pill ok">every ${Math.round(o.interval_s / 60)} min</span>${o.tx_remaining != null ? ` ${o.tx_remaining} left` : ""}` : '<span class="pill">stopped</span>'}
@@ -1609,10 +1644,11 @@ function packetDetailHtml(d) {
   const kv = [];
   kv.push(["When", `${fmtDateTime(d.ts)} (${ago(d.ts)} ago)`]);
   kv.push(["Direction", d.direction === "tx" ? "Sent by you" : "Received"]);
+  kv.push(["From", callLink(d.source)]);
   if (d.tnc || d.via) kv.push([d.direction === "tx" ? "Sent via" : "Heard on", esc(viaLabel(d.via) || d.tnc) + (d.duplicate ? ' <span class="pill" title="Another TNC heard it first; this copy was logged but not acted on">duplicate</span>' : "")]);
   kv.push(["Type", esc(dec.type) + (dec.third_party ? " (third-party)" : "")]);
   if (d.device) kv.push(["Device", esc(d.device)]);
-  if (dec.name) kv.push([d.ptype === "item" ? "Item" : "Object", `<button class="link" data-station="${esc(dec.name)}">${esc(dec.name)}</button>${dec.alive === false ? ' <span class="pill bad">killed</span>' : ""}`]);
+  if (dec.name) kv.push([d.ptype === "item" ? "Item" : "Object", `${callLink(dec.name)}${dec.alive === false ? ' <span class="pill bad">killed</span>' : ""}`]);
   const pos = dec.position;
   if (pos) {
     kv.push(["Position", `${fmtCoord(pos.lat, pos.lon)} · ${maidenhead(pos.lat, pos.lon)}`]);
@@ -1624,9 +1660,9 @@ function packetDetailHtml(d) {
   if (pos && pos.phg) kv.push(["PHG", `${pos.phg.power_w} W, ${pos.phg.height_ft} ft, ${pos.phg.gain_db} dBi${pos.phg.dir_deg ? `, ${compass(pos.phg.dir_deg)}` : ", omni"} · range ≈ ${pos.phg.range_mi} mi`]);
   if (dec.weather) kv.push(["Weather", `<div class="wx-grid">${wxCells(dec.weather)}</div>`]);
   if (dec.telemetry && dec.telemetry.analog) kv.push(["Telemetry", `#${esc(dec.telemetry.seq)} · analog ${dec.telemetry.analog.join(", ")} · bits <code>${esc(dec.telemetry.bits)}</code>`]);
-  if (dec.telemetry && dec.telemetry.def) kv.push(["Telemetry labels", `${esc(dec.telemetry.def)} for ${esc(dec.addressee)}: ${esc(dec.telemetry.values.join(", "))}`]);
+  if (dec.telemetry && dec.telemetry.def) kv.push(["Telemetry labels", `${esc(dec.telemetry.def)} for ${callOrText(dec.addressee)}: ${esc(dec.telemetry.values.join(", "))}`]);
   if (dec.type === "query") kv.push(["Query", `?${esc(dec.text)}?`]);
-  if (dec.addressee && !(dec.telemetry && dec.telemetry.def)) kv.push(["To", esc(dec.addressee)]);
+  if (dec.addressee && !(dec.telemetry && dec.telemetry.def)) kv.push(["To", callOrText(dec.addressee)]);
   if (dec.text != null) kv.push(["Text", esc(dec.text)]);
   if (dec.msgno) kv.push(["Msg #", esc(dec.msgno) + (dec.reply_ack ? ` (acks ${esc(dec.reply_ack)})` : "")]);
   if (dec.bulletin_id) kv.push(["Bulletin", `BLN${esc(dec.bulletin_id)}${esc(dec.bulletin_group || "")}`]);
@@ -1635,22 +1671,24 @@ function packetDetailHtml(d) {
   if (dec.error) kv.push(["Decode error", `<span class="bad-text">${esc(dec.error)}</span>`]);
 
   const hops = d.hops.length ? `<ul class="hops">${d.hops.map((h, i) => `
-    <li><span class="n">${i + 1}</span><span class="grow"><strong>${esc(h.call)}</strong>
+    <li><span class="n">${i + 1}</span><span class="grow"><strong>${!h.alias && !isServerHop(d.hops, i) && isCallsign(h.call) ? callLink(h.call) : esc(h.call)}</strong>
       ${h.alias ? '<span class="small muted">alias</span>' : h.device ? `<span class="small muted">${esc(h.device)}</span>` : ""}
       ${!h.alias && h.used ? (h.lat != null ? `<div class="small muted">${fmtCoord(h.lat, h.lon)}</div>` : '<div class="small muted">position unknown</div>') : ""}</span>
       ${d.direction === "tx" ? '<span class="pill">requested</span>' : h.used ? '<span class="pill ok">✓ relayed</span>' : '<span class="pill">unused</span>'}</li>`).join("")}</ul>`
     : '<div class="small muted">No digipeaters in the path.</div>';
 
   const r = d.route || [];
-  const routeTxt = r.length > 1 ? `${r.map((p) => esc(p.call)).join(" → ")}${d.route_km ? ` · ${fmtDist(d.route_km)}` : ""}` : "";
+  const servers = new Set(d.hops.filter((h, i) => isServerHop(d.hops, i)).map((h) => h.call));
+  const linkable = (c) => !servers.has(c) && isCallsign(c);
+  const routeTxt = r.length > 1 ? `${r.map((p, i) => (i === 0 || linkable(p.call) ? callLink(p.call) : esc(p.call))).join(" → ")}${d.route_km ? ` · ${fmtDist(d.route_km)}` : ""}` : "";
   const routeNote = d.direction === "rx" && !d.receiver_known ? '<p class="hint">Set your location in Settings to draw the last hop to you.</p>' : "";
-  const unk = d.unlocated_digis?.length ? `<p class="hint">No known position for ${d.unlocated_digis.map(esc).join(", ")} yet, so that hop is skipped on the map.</p>` : "";
+  const unk = d.unlocated_digis?.length ? `<p class="hint">No known position for ${d.unlocated_digis.map((c) => (linkable(c) ? callLink(c) : esc(c))).join(", ")} yet, so that hop is skipped on the map.</p>` : "";
   return `
     <div style="display:flex;justify-content:space-between;align-items:center">
       <strong>Packet #${d.id}</strong><button class="link" data-close>Close</button></div>
     <div class="raw" style="margin-top:6px">${esc(d.raw)}</div>
     <h3>Decoded</h3><dl>${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
-    <h3>Path · ${esc(d.how)}</h3>${hops}
+    <h3>Path · ${textCallLinks(d.how)}</h3>${hops}
     <h3>Route</h3>
     ${routeTxt ? `<div>${routeTxt}</div><button data-route style="margin-top:6px">Show route on map</button>` : '<div class="small muted">Not enough known positions to draw a route.</div>'}
     ${unk}${routeNote}
@@ -1710,26 +1748,19 @@ async function loadStationPackets(name) {
   if (state.selected !== name) return;
   const via = {};
   list.filter((p) => p.direction === "rx").forEach((p) => { via[p.how] = (via[p.how] || 0) + 1; });
-  const viaTxt = Object.entries(via).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${esc(k)} (${n})`).join(", ");
+  const viaTxt = Object.entries(via).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${textCallLinks(k)} (${n})`).join(", ");
   const html = list.length ? `
     <h4 style="margin:10px 0 2px;font-size:12px;color:var(--muted)">HEARD</h4>
     <div class="small">${viaTxt || "—"}</div>
     <h4 style="margin:10px 0 2px;font-size:12px;color:var(--muted)">RECENT PACKETS · click to see the route</h4>
     <ul class="station-pkts">${list.slice(0, 12).map((p) => `
-      <li data-pkt="${p.id}"><span class="muted">${fmtTime(p.ts)}</span><span>${p.direction === "tx" ? "⬆" : "⬇"} ${esc(p.how)}</span></li>`).join("")}</ul>`
+      <li data-pkt="${p.id}"><span class="muted">${fmtTime(p.ts)}</span><span>${p.direction === "tx" ? "⬆" : "⬇"} ${textCallLinks(p.how)}</span></li>`).join("")}</ul>`
     : '<div class="small muted" style="margin-top:8px">No packets stored.</div>';
   if (state.stPkts?.name === name) state.stPkts.html = html;
   const wrap = $("#station-pkts-wrap");
   if (wrap) wrap.innerHTML = html;
 }
 $("#station-detail").addEventListener("click", async (e) => {
-  const other = e.target.closest(".link-row [data-station]");
-  if (other) {  // jump to the station at the other end of a radio link
-    const st = state.stations.get(other.dataset.station);
-    if (!st) { toast(`${other.dataset.station} has no entry of its own yet`, true); return; }
-    selectStation(st.name, true);
-    return;
-  }
   const li = e.target.closest("li[data-pkt]");
   if (!li) return;
   try { showRoute(await api(`/api/packets/${li.dataset.pkt}`)); } catch (err) { toast(err.message, true); }
@@ -1750,7 +1781,44 @@ let stMap = null;
   $("#st-age").value = age !== null && [...$("#st-age").options].some((o) => o.value === age) ? age : "24";
 })();
 
-const stLink = (name) => `<button type="button" class="link" data-st="${esc(name)}">${esc(name)}</button>`;
+
+// Open a station, object or item on the Stations page, from anywhere. A name with no entry of
+// its own (a digipeater heard only in paths, a station that has only sent messages) leaves you
+// where you are with a note. Names are used exactly as stored: object names may start or end
+// with a space.
+const stpBack = []; // pages left by a callsign link, for the browser's Back button
+async function openStationPage(name) {
+  if (name == null || name === "" || displayMode()) return;
+  name = String(name);
+  if (!$("#bell-menu").hidden) { $("#bell-menu").hidden = true; renderAlerts(); }
+  for (const id of ["#map-opts", ".tabs"]) document.querySelector(id).classList.remove("open");
+  for (const id of ["#src-menu", "#ctx-menu"]) $(id).hidden = true;
+  if (!state.stations.has(name) && !state.stp.all.has(name)) {
+    try { await api(`/api/stations/${encodeURIComponent(name)}`); } catch (err) {
+      toast(/not found/.test(err.message)
+        ? `${name} has no page of its own: it has been heard only in paths or messages, or has been forgotten`
+        : err.message, true);
+      return;
+    }
+  }
+  stpSelect(name); // first, so stpShow sees it loading and does not start another
+  if (state.view !== "stations") {
+    stpBack.push(state.view);
+    history.pushState({ stationPage: name }, "");
+    showView("stations");
+  }
+}
+window.addEventListener("popstate", () => { if (stpBack.length && !displayMode()) showView(stpBack.pop()); });
+// Capture phase: runs before a clickable row's own handler (open the packet, the conversation),
+// and stops it.
+document.addEventListener("click", (e) => {
+  const b = e.target.closest?.("[data-call-link]");
+  if (!b) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openStationPage(b.dataset.callLink);
+}, true);
+
 const rangeLabel = (h) => (h >= 48 ? `${h / 24} days` : `${h} h`);
 const rangeButtons = (which, cur) => ST_RANGES.map((h) =>
   `<button type="button" data-range="${which}" data-h="${h}" class="${h === cur ? "active" : ""}">${rangeLabel(h)}</button>`).join("");
@@ -1763,8 +1831,10 @@ function kmBetween(a, b) {
 function stpShow() {
   if (!state.stp.loaded || Date.now() - state.stp.loaded > 60000) loadStationsList();
   else renderStationsList();
-  if (state.stp.selected && state.stp.st?.name !== state.stp.selected) stpSelect(state.stp.selected, { quiet: true });
-  else if (state.stp.selected) stpRefreshSoon(0);
+  const sel = state.stp.selected;
+  if (sel && sel === state.stp.loading) { /* already on its way (openStationPage) */ }
+  else if (sel && state.stp.st?.name !== sel) stpSelect(sel, { quiet: true });
+  else if (sel) stpRefreshSoon(0);
   if (stMap) stMap.redraw();
 }
 
@@ -1835,10 +1905,10 @@ function renderStationsList() {
   $("#st-count").textContent = notes.join(" · ");
   $("#st-list").innerHTML = rows.slice(0, ST_LIST_MAX).map((st) => {
     const d = dist(st);
-    const sub = st.kind !== "station" ? `${st.kind} by ${st.source}` : st.comment || st.status || st.device || "";
+    const sub = st.kind !== "station" ? `${esc(st.kind)} by ${callLink(st.source)}` : esc(st.comment || st.status || st.device || "");
     return `<li data-name="${esc(st.name)}" class="${st.name === state.stp.selected ? "sel" : ""}">
       <span class="sym">${symbolHtml(st.symbol_table, st.symbol_code)}</span>
-      <span class="nm"><span class="name">${esc(st.name)}</span><span class="small muted">${esc(sub)}</span></span>
+      <span class="nm"><span class="name">${esc(st.name)}</span><span class="small muted">${sub}</span></span>
       <span class="meta small muted">${ago(st.last_heard)} ago${d ? `<br>${fmtDist(d.km)} ${d.dir}` : ""}</span></li>`;
   }).join("") || stpNoMatch();
 }
@@ -1863,13 +1933,14 @@ $("#st-list").addEventListener("click", (e) => {
 });
 
 async function stpSelect(name, { quiet = false } = {}) {
-  const changed = name !== state.stp.st?.name;
+  const changed = name !== state.stp.st?.name, before = state.stp.selected;
   state.stp.selected = name;
   if (name) localStorage.setItem("stationsSel", name); else localStorage.removeItem("stationsSel");
   document.querySelectorAll("#st-list li[data-name]").forEach((li) => li.classList.toggle("sel", li.dataset.name === name));
   if (!name) { $("#st-body").hidden = true; $("#st-empty").hidden = false; state.stp.st = null; return; }
   if (!quiet) { clearTimeout(state.stp.refreshTimer); state.stp.refreshTimer = null; }
   const seq = ++state.stp.seq, enc = encodeURIComponent(name);
+  state.stp.loading = name;
   let st, ov, msgs, pkts;
   try {
     [st, ov, msgs, pkts] = await Promise.all([
@@ -1877,15 +1948,17 @@ async function stpSelect(name, { quiet = false } = {}) {
       api(`/api/stations/${enc}/messages?limit=100`), api(`/api/stations/${enc}/packets?limit=50`)]);
   } catch (err) {
     if (seq !== state.stp.seq) return;
+    state.stp.loading = null;
     if (!quiet) toast(/not found/.test(err.message) ? `${name} has not been heard, or has been forgotten` : err.message, true);
     if (state.stp.st?.name !== name) {
-      state.stp.selected = state.stp.st?.name || null;
+      state.stp.selected = state.stp.st?.name || (before !== name ? before : null);
       if (state.stp.selected) localStorage.setItem("stationsSel", state.stp.selected); else localStorage.removeItem("stationsSel");
       renderStationsList();
     }
     return;
   }
   if (seq !== state.stp.seq) return;
+  state.stp.loading = null;
   state.stp.st = st; state.stp.ov = ov; state.stp.msgs = msgs; state.stp.pkts = pkts;
   if (state.stp.all.has(st.name)) state.stp.all.set(st.name, st);
   if (changed) { $("#st-pkt").hidden = true; state.stp.fitted = ""; }
@@ -1922,7 +1995,7 @@ function renderStpHead(st, ov) {
   const rows = stationRows(st);
   const d = st.lat != null ? fromHere(st.lat, st.lon) : null;
   if (d) rows.splice(rows.findIndex((r) => r[0] === "Position") + 1, 0, ["From you", `${fmtDist(d.km)} ${d.dir}`]);
-  if (st.kind !== "station") rows.push(["Sent by", stLink(ov.sender)]);
+  if (st.kind !== "station") rows.push(["Sent by", callLink(ov.sender)]);
   rows.push(["First heard", `${fmtDateTime(st.first_heard)} (${ago(st.first_heard)} ago)`]);
   const p = ov.packets;
   const rx = p.by_via.filter((r) => r.direction === "rx").map((r) => `${esc(connName(r.via))} ${r.count}`);
@@ -1934,11 +2007,11 @@ function renderStpHead(st, ov) {
     : `<span class="muted">none in the packet log, which keeps ${ov.kept_days.packets} days</span>`]);
   if (ov.other_ssids.length) {
     rows.push([st.kind === "station" ? "Same callsign" : "Sender's callsign",
-      ov.other_ssids.map((o) => `${stLink(o.name)} <span class="small muted">${ago(o.last_heard)} ago</span>`).join(" · ")]);
+      ov.other_ssids.map((o) => `${callLink(o.name)} <span class="small muted">${ago(o.last_heard)} ago</span>`).join(" · ")]);
   }
   if (ov.objects.length) {
     rows.push([st.kind === "station" ? "Objects and items" : "Also sent",
-      ov.objects.slice(0, 40).map((o) => stLink(o.name)).join(" · ")
+      ov.objects.slice(0, 40).map((o) => callLink(o.name)).join(" · ")
         + (ov.objects.length > 40 ? ` <span class="small muted">and ${ov.objects.length - 40} more</span>` : "")]);
   }
   const call = st.kind === "station" ? st.name : st.source;
@@ -2018,7 +2091,7 @@ async function loadStpCharts(st) {
 
 function renderStpMessages(st, msgs) {
   const me = state.status?.mycall;
-  const who = (c) => (c === me ? "you" : stLink(c));
+  const who = (c) => (c === me ? "you" : callOrText(c));
   const peer = st.kind === "station" ? st.name : st.source;
   const withMe = msgs.some((m) => m.direction !== "ovh" && m.peer === peer);
   msgs = msgs.filter((m) => m.direction !== "ovh" || viaMatch(m.via));
@@ -2052,11 +2125,11 @@ function renderStpAlerts(list) {
 
 function renderStpPackets(st, ov, list) {
   list = list.filter((p) => p.direction === "tx" || viaMatch(p.via));
-  const about = st.kind !== "station" ? ` from ${esc(ov.sender)} about ${esc(st.name)}` : "";
+  const about = st.kind !== "station" ? ` from ${callLink(ov.sender)} about ${esc(st.name)}` : "";
   $("#st-pkts").innerHTML = `<h3>Packets${about} · click one to inspect it</h3>`
     + (list.length ? `<ul class="st-rows">${list.map((p) => `<li data-pkt="${p.id}">
         <span class="when">${fmtDateTime(p.ts)}</span>
-        <span>${p.direction === "tx" ? "⬆" : "⬇"} ${esc(p.how)}${connections().length > 1 && p.via ? ` · ${esc(viaLabel(p.via))}` : ""}</span>
+        <span>${p.direction === "tx" ? "⬆" : "⬇"} ${textCallLinks(p.how)}${connections().length > 1 && p.via ? ` · ${esc(viaLabel(p.via))}` : ""}</span>
         <span class="txt mono">${esc(p.info)}</span></li>`).join("")}</ul>${list.length >= 50 ? '<div class="small muted">The newest 50.</div>' : ""}`
       : '<p class="empty">No packets kept.</p>');
 }
@@ -2068,8 +2141,6 @@ function stpRedrawHead(name) {
 
 $("#st-body").addEventListener("click", async (e) => {
   const st = state.stp.st;
-  const link = e.target.closest("[data-st], .link-row [data-station]");
-  if (link) { stpSelect(link.dataset.st || link.dataset.station); return; }
   const pkt = e.target.closest("li[data-pkt]");
   if (pkt) {
     await openPacket(Number(pkt.dataset.pkt), { panel: "#st-pkt" });
@@ -2102,8 +2173,8 @@ function packetRow(p) {
   return `<tr data-pkt="${p.id}" class="${p.direction} ${p.error ? "err" : ""} ${state.pktSel === p.id ? "sel" : ""}">
     <td class="small">${fmtTime(p.ts)}</td>
     <td>${p.direction === "tx" ? "⬆" : "⬇"}</td>
-    <td>${esc(p.source)}</td>
-    <td>${esc(p.dest)}${p.path ? "," + esc(p.path) : ""}</td>
+    <td>${callLink(p.source)}</td>
+    <td>${esc(p.dest)}${p.path ? "," + pathLinks(p.path) : ""}</td>
     <td class="type" title="${esc(p.error || "")}">${esc(p.ptype)}</td>
     <td class="tnc small">${esc(viaLabel(p.via) || p.tnc || "")}${p.duplicate ? ' <span class="pill" title="Also heard on another TNC; handled once">dup</span>' : ""}</td>
     <td class="info">${esc(p.info)}</td></tr>`;
@@ -2969,8 +3040,8 @@ $("#bell-menu").addEventListener("click", async (e) => {
   const item = e.target.closest("[data-station]");
   if (!item) return;
   $("#bell-menu").hidden = true; renderAlerts();
-  if (HEALTH_ALERTS.includes(item.dataset.kind)) showView("stats");
-  else { showView("map"); selectStation(item.dataset.station, true); }
+  if (HEALTH_ALERTS.includes(item.dataset.kind) || item.dataset.kind === "digest") showView("stats");
+  else openStationPage(item.dataset.station);
 });
 function onAlert(a) {
   state.alerts.unshift(a);
@@ -3018,7 +3089,7 @@ async function loadWeather() {
   $("#wx-table").innerHTML = rows.length ? `<div style="overflow-x:auto"><table class="wx-table">
     <thead><tr><th>Station</th><th>Distance</th><th>Temp</th><th>Humidity</th><th>Pressure</th><th>Wind</th><th>Gust</th><th>Rain 1 h</th><th>Rain 24 h</th><th>Updated</th></tr></thead>
     <tbody>${rows.map((r) => { const w = r.weather; return `<tr>
-      <td><button class="link" data-station="${esc(r.name)}">${esc(r.name)}</button></td>
+      <td>${callLink(r.name)}</td>
       <td>${r.km == null ? "—" : fmtDist(r.km)}</td>
       <td><strong>${num(w.temp_f, (v) => `${uTemp(v).toFixed(metric() ? 1 : 0)}${tempUnit()}`)}</strong></td>
       <td>${num(w.humidity, (v) => `${Math.round(v)}%`)}</td>
@@ -3031,13 +3102,9 @@ async function loadWeather() {
     : '<div class="empty">No weather stations heard in the last 24 hours.</div>';
   const alerts = d.alerts.filter((a) => viaMatch(a.via));
   $("#wx-alerts-card").hidden = !alerts.length;
-  $("#wx-alerts").innerHTML = alerts.map((a) => `<div class="wx-alert"><strong>${esc(a.addressee)}</strong> <span class="small muted">from ${esc(a.source)} · ${fmtDateTime(a.ts)}</span><div>${esc(a.text)}</div></div>`).join("");
+  $("#wx-alerts").innerHTML = alerts.map((a) => `<div class="wx-alert"><strong>${esc(a.addressee)}</strong> <span class="small muted">from ${callOrText(a.source)} · ${fmtDateTime(a.ts)}</span><div>${esc(a.text)}</div></div>`).join("");
   $("#wx-updated").textContent = `${rows.length} station${rows.length === 1 ? "" : "s"} · updated ${fmtTime(new Date())}`;
 }
-$("#view-weather").addEventListener("click", (e) => {
-  const b = e.target.closest("[data-station]");
-  if (b) { showView("map"); selectStation(b.dataset.station, true); }
-});
 
 // ----------------------------------------------------------- who hears me
 state.heardMe = null;
@@ -3051,7 +3118,7 @@ async function loadHeardMe() {
   $("#hm-table").innerHTML = d.relays.length ? `<table>
     <thead><tr><th>Station</th><th>Role</th><th>Relayed</th><th>Heard you directly</th><th>Distance</th><th>Seen on</th><th>Last</th></tr></thead>
     <tbody>${d.relays.map((r) => `<tr>
-      <td><button class="link" data-station="${esc(r.call)}">${esc(r.call)}</button></td>
+      <td>${callLink(r.call)}</td>
       <td>${r.role === "igate" ? "iGate (to internet)" : "Digipeater"}</td>
       <td>${r.packets}</td><td>${r.role === "digi" ? r.first_hop : "—"}</td>
       <td>${r.km == null ? "position unknown" : fmtDist(r.km)}</td>
@@ -3140,15 +3207,15 @@ function renderStats(d) {
   const rank = (items, key, fmt = (x) => x.toLocaleString(), click = true) => {
     if (!items.length) return '<div class="empty">Nothing yet.</div>';
     const max = Math.max(...items.map((x) => x[key]));
-    return `<ul class="rank">${items.map((x) => `<li><span>${click ? `<button class="link" data-station="${esc(x.call)}">${esc(x.call)}</button>` : esc(x.call ?? x.label)}</span><span class="n">${fmt(x[key])}</span><span class="bar" style="width:${Math.max(2, (100 * x[key]) / max)}%"></span></li>`).join("")}</ul>`;
+    return `<ul class="rank">${items.map((x) => `<li><span>${click ? callLink(x.call) : esc(x.call ?? x.label)}</span><span class="n">${fmt(x[key])}</span><span class="bar" style="width:${Math.max(2, (100 * x[key]) / max)}%"></span></li>`).join("")}</ul>`;
   };
   const mis = d.misconfigured || [];
   $("#stats-misconf").innerHTML = mis.length ? `<table>
     <thead><tr><th>Station</th><th>What's wrong</th><th>How it reached you</th><th>Packets</th><th>Last heard</th></tr></thead>
     <tbody>${mis.map((m) => `<tr>
-      <td><button class="link" data-station="${esc(m.call)}">${esc(m.call)}</button><div class="small muted mono">${esc(m.dest)}</div></td>
+      <td>${callLink(m.call)}<div class="small muted mono">${esc(m.dest)}</div></td>
       <td>${m.problems.map((x) => `<div>${esc(x)}</div>`).join("")}<div class="small muted mono" title="Latest packet">${esc(m.example || "")}</div></td>
-      <td>${esc(viaLabel(m.via) || "")}${m.relayed_by.length ? ` · via ${esc(m.relayed_by.join(", "))}` : m.digipeated ? " · digipeated (relay didn't add its callsign)" : " · direct"}</td>
+      <td>${esc(viaLabel(m.via) || "")}${m.relayed_by.length ? ` · via ${m.relayed_by.map((c) => callOrText(c)).join(", ")}` : m.digipeated ? " · digipeated (relay didn't add its callsign)" : " · direct"}</td>
       <td>${m.packets}</td>
       <td class="small muted">${ago(m.last)} ago</td></tr>`).join("")}
     </tbody></table>` : '<div class="empty">None heard in this window.</div>';
@@ -3181,10 +3248,6 @@ function renderStats(d) {
   $("#stats-health").innerHTML = `<dl class="health">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
 }
 
-$("#view-stats").addEventListener("click", (e) => {
-  const b = e.target.closest("[data-station]");
-  if (b) { showView("map"); selectStation(b.dataset.station, true); }
-});
 
 // ----------------------------------------------------------- heard by radio
 // The slower-changing half of the Stats page: asked for when the page opens or a choice
@@ -3232,7 +3295,7 @@ function renderHeardStats(d) {
   $("#hs-table").innerHTML = good.length ? `<table>
     <thead><tr><th>Station</th><th>Heard direct</th><th>Heard relaying</th><th>Missed</th><th>Share heard</th><th>Last position</th><th>Furthest heard</th><th>First</th><th>Last</th></tr></thead>
     <tbody>${good.map((x) => `<tr>
-      <td><button class="link" data-station="${esc(x.call)}">${esc(x.call)}</button></td>
+      <td>${callLink(x.call)}</td>
       <td>${n(x.direct)}</td><td>${x.relayed ? n(x.relayed) : "—"}</td><td>${x.missed ? n(x.missed) : "—"}</td>
       <td>${x.missed ? `${x.share_pct}%` : "—"}</td>
       <td>${dist(x)}</td><td>${x.far_km == null ? "—" : fmtDist(x.far_km)}</td>
@@ -3242,12 +3305,12 @@ function renderHeardStats(d) {
   $("#hs-never").innerHTML = d.never_heard.length ? `<table>
     <thead><tr><th>Station</th><th>Last position</th><th>Packets missed</th><th>Last</th></tr></thead>
     <tbody>${d.never_heard.map((x) => `<tr>
-      <td><button class="link" data-station="${esc(x.call)}">${esc(x.call)}</button></td>
+      <td>${callLink(x.call)}</td>
       <td>${dist(x)}</td><td>${n(x.missed)}</td>
       <td class="small muted">${x.last_missed ? `${ago(x.last_missed)} ago` : ""}</td></tr>`).join("")}</tbody></table>`
     : `<div class="empty">${d.located ? "None. Either every station known to be on the air nearby has been heard at least once, or nothing is reporting them: that takes an APRS-IS connection." : "Set your location in Settings → My beacon to find them."}</div>`;
   $("#hs-doubt").innerHTML = doubt.length ? `<h3>Set aside <span class="hint">further than the ${n(Math.round(uDist(d.range_km)))} ${distUnit()} this radio is set to believe (Settings → Connections), so most likely relayed without saying so</span></h3>
-    <p class="small">${doubt.map((x) => `<button class="link" data-station="${esc(x.call)}">${esc(x.call)}</button> ${fmtDist(x.far_km)} · ${n(x.heard)} packet${x.heard === 1 ? "" : "s"}`).join(" &nbsp;·&nbsp; ")}</p>` : "";
+    <p class="small">${doubt.map((x) => `${callLink(x.call)} ${fmtDist(x.far_km)} · ${n(x.heard)} packet${x.heard === 1 ? "" : "s"}`).join(" &nbsp;·&nbsp; ")}</p>` : "";
 }
 $("#hs-conn").addEventListener("change", () => setHeardPref("conn", $("#hs-conn").value));
 $("#hs-months").addEventListener("change", () => setHeardPref("months", $("#hs-months").value));

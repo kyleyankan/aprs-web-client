@@ -15,13 +15,21 @@ For a description of every control on every page, see the [user guide](user-guid
 
 | Part | What it does |
 | --- | --- |
-| **Your callsign** | Top left. It reads `N0CALL` until you set one. |
+| **Your callsign** | Top left. It reads `N0CALL` until you set one. Click it to open your own station on the Stations page. |
 | **The tabs** | The pages of the app. A red number on **Messages** or **Bulletins** counts what you have not read yet. When the window is too narrow for all of them, the ones that do not fit move into a **More** menu at the end of the row. |
 | **The bell** | Alerts: watched callsigns, new stations nearby, emergencies, and warnings about your own station. |
 | **Sources** | Shown when you have more than one connection. Limits every page to the connections you tick. |
 | **Beacon now** | Sends your position beacon straight away, after showing you the packet. See [Your own beacon](#your-own-beacon). |
 | **TX** | The master transmit switch. Click it and nothing more is sent until you turn it back on. |
 | **The dot** | Green: connections up. Red: none connected. Amber: one is down, or something needs a look. |
+
+**Callsigns are links.** Wherever the app shows a callsign or an object's name as such (in the
+packet log and inspector, a message thread, the bulletins, the weather and stats tables, the
+station panel on the map, a digipeater in a path), it is underlined with dots: click it to open
+that station on the [Stations](#stations) page, and use the browser's Back button to return.
+Clicking an alert does the same. Path aliases such as `WIDE1-1`, groups and services are not links,
+and a call heard only in paths or messages has no page of its own: you get a note and stay where
+you are. On a phone, a tap on a packet row still opens the packet.
 
 ## The map
 
@@ -309,7 +317,8 @@ not. [Getting started](getting-started.md#3-your-beacon) covers setting it up.
 ## Stations
 
 One page for everything the app keeps about one station, object or item. Open it from the
-**Stations** tab, or with **Details** in the station panel on the map.
+**Stations** tab, with **Details** in the station panel on the map, or by clicking any callsign or
+object name in the app (your own callsign, top left, opens yours).
 
 - **The list** on the left finds stations by callsign (`W1AW*` and `W1AW-?` match every SSID), or
   by words in the comment, status or device. Narrow it to stations, objects and items, weather
@@ -347,7 +356,8 @@ sent.
 - **Pause** holds the list still while you read.
 - **Click a row** to inspect it: the raw packet, the decoded fields, the radio or software that
   sent it, each hop of the path and whether it was used, and the route with its length.
-  **Show route on map** draws that route.
+  **Show route on map** draws that route. Click the sender's or a digipeater's callsign instead to
+  open it on the Stations page.
 
 ## Weather
 
@@ -355,8 +365,9 @@ The **Weather** tab lists every weather station heard, nearest first.
 
 ![The Weather page: a table of weather stations with temperature, humidity, pressure, wind and rain](images/using/weather.png)
 
-Click a station's name to open it on the map, with its current readings and graphs of the last
-24 hours:
+Click a station's name to open it on the [Stations](#stations) page, with its current readings and
+graphs from 6 hours to 7 days. Click its marker on the map for the same readings and graphs of the
+last 24 hours:
 
 <img src="images/using/weather-station.png" alt="A weather station's details: current readings, then temperature, wind and pressure graphs" width="300">
 
@@ -386,7 +397,8 @@ The bell collects alerts. A red number on it counts the new ones.
 <img src="images/using/alerts.png" alt="The Alerts list open under the bell, with one alert" width="348">
 
 You choose what to be told about in Settings, under Alerts: callsigns on your watch list, any new
-station within a distance, and emergency beacons.
+station within a distance, and emergency beacons. Click an alert to open its station on the
+Stations page; a warning about your own station opens Stats.
 
 The app also watches your own station and warns you when a connection is up but something is
 wrong: a radio has gone quiet, or nobody is repeating you.

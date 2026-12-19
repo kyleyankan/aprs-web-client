@@ -61,6 +61,13 @@ button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 600; }
 button.danger { color: var(--bad); }
 button.link { background: none; border: none; color: var(--accent); padding: 0; }
+/* A callsign that opens its Stations page: reads as the name it is, underlined on hover. */
+button.call-link { color: inherit; font: inherit; text-align: inherit; cursor: pointer; white-space: nowrap; text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 2px; }
+button.call-link:hover, button.call-link:focus-visible { color: var(--accent); text-decoration: underline; }
+#mycall { text-decoration: none; } /* the header callsign: a link once it is set */
+#mycall:not([data-call-link]) { cursor: default; color: inherit; }
+/* On a phone, a tap on a packet row opens the packet; its inspector has the sender's link. */
+@media (max-width: 760px) { #pkt-body .call-link { pointer-events: none; text-decoration: none; } }
 button:disabled { opacity: .5; cursor: not-allowed; }
 code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
 .muted { color: var(--muted); }

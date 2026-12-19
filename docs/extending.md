@@ -106,6 +106,7 @@ over the whole station for older plugins, unsupported and marked on the Plugins 
 | What plugins can call | `app/plugins/base.py`, `_queries.py`, `_store.py`, `_helpers.py`, `_types.py` |
 | Settings page | `#cfg-form` in `index.html`, `cfgFields` in `app.js` |
 | Stations page | the `// stations page` section of `app.js` (`stpSelect`, `renderStp*`, `stMap`); `GET /api/stations/{name}/overview` and `/messages` in `routes.py`. Its facts and charts share `stationRows()` and `stationChartsHtml()` with the map's station panel |
+| Callsign links | `callLink(name)` (a name known to be a station), `callOrText(value)` (an addressee that may be a group or service), `pathLinks(path)`, `textCallLinks(prose)`, near the top of `app.js`; one capture-phase click handler (`openStationPage`) opens them |
 
 ## Recipes
 
@@ -263,7 +264,8 @@ Tests: collect events with
    class.
 3. Add an emoji for it to `ALERT_ICON` in `app.js` (unknown kinds, including those of the
    operator's own plugins, show a bell). If it is about a connection rather than a station, add it to
-   `HEALTH_ALERTS` so a click opens Stats.
+   `HEALTH_ALERTS` so a click opens Stats; any other kind opens its `station` on the Stations page
+   (`openStationPage`), so pass a real station or object name.
 4. A distance in the text is in km: convert it in `alertText()`, as range alerts are.
 5. If the app raises it (not a plugin), add it to `APP_ALERTS` in `app/plugins/telegram.py`;
    otherwise the Telegram bridge treats it as a plugin's alert and posts it under the default
@@ -284,7 +286,8 @@ Tests: copy `test_alerts_watch_range_emergency`.
 3. In `showView()`, add the page's load hook. For a page that refreshes, declare its timer next to
    `pluginsTimer`, then clear and start it like the Plugins page does.
 4. Write `loadName()` in its own `// ----- name` section: fetch with `api()`, render with a template,
-   and pass every server string through `esc()`.
+   and pass every server string through `esc()`. Show a callsign or object name with
+   `callLink(name)` (it escapes for you), so it opens on the Stations page like everywhere else.
 5. Follow the Sources filter (every page does): filter rows with `viaMatch(row.via)` or
    `viaMatch(station.heard_on)`, or pass `sourcesParam()` to a route that takes `via`, and re-render
    the page from `setSources()`.
@@ -327,6 +330,11 @@ The API is a promise to plugin authors. `tests/plugins/test_api_contract.py` pin
   Text that goes into a `data-tip` attribute is read back by the browser and set as HTML, so it needs
   `esc()` twice: once for the HTML inside the tooltip and once for the attribute. `toast()`,
   `notify()` and `askConfirm()` use plain text and are safe.
+- **Show callsigns with `callLink()`, not a new click handler.** One capture-phase listener opens
+  every `[data-call-link]` on the Stations page and stops the click there, so a row or card around
+  it never sees that click. For an addressee or path entry that may be an alias, group or service,
+  use `callOrText()` or `pathLinks()`; for server-written prose such as a packet's `how`, use
+  `textCallLinks()`. Pass raw values: they escape for you.
 - **Slice strings to their column length** (`name[:16]`, `text[:255]`) and clean packet text with
   `aprs.clean_text`. SQLite accepts too-long strings and NUL bytes; PostgreSQL rejects them, so the
   tests won't catch it.
