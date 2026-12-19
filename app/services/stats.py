@@ -82,9 +82,10 @@ def problems_in(source: str, dest: str, path: str, info: str, ptype: str) -> lis
 
 def misconfigured(candidates: Iterable[Sequence[Any]]) -> list[dict[str, Any]]:
     """Stations whose packets show a setup mistake.  ``candidates`` are the packets worth a look,
-    as (source, dest, path, via, info, ptype, ts, packets like it from that station)."""
+    as (id, source, dest, path, via, info, ptype, ts, packets like it from that station)."""
     found: dict[str, dict[str, Any]] = {}
-    for source, dest, path, via, info, ptype, ts, count in candidates:
+    newest: dict[str, int] = {}  # id of the packet each station's example comes from
+    for pid, source, dest, path, via, info, ptype, ts, count in candidates:
         problems = problems_in(source, dest, path, info, ptype)
         if not problems:
             continue
@@ -93,7 +94,10 @@ def misconfigured(candidates: Iterable[Sequence[Any]]) -> list[dict[str, Any]]:
         # One line per kind of problem; the latest wording wins (readings change).
         kinds = {x.split(":")[0]: x for x in e["problems"]} | {x.split(":")[0]: x for x in problems}
         e["problems"] = list(kinds.values())
-        if ts >= e["last"]:
+        # The newest by id, the order packets were stored in: two can share a time, and a
+        # computer's clock can step back.
+        if pid > newest.get(source, -1):
+            newest[source] = pid
             e |= {"last": ts, "dest": dest, "path": path, "via": via, "example": info.strip()[:120]}
     out = sorted(found.values(), key=lambda e: e["last"], reverse=True)[:50]
     for e in out:
@@ -203,7 +207,15 @@ async def _latest_per_station(
     )
     newest = aliased(Packet)
     q = select(
-        newest.source, newest.dest, newest.path, newest.via, newest.info, newest.ptype, newest.ts, per.c.n
+        newest.id,
+        newest.source,
+        newest.dest,
+        newest.path,
+        newest.via,
+        newest.info,
+        newest.ptype,
+        newest.ts,
+        per.c.n,
     ).join(per, newest.id == per.c.last)
     return list((await s.execute(q)).tuples())
 
