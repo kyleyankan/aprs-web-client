@@ -105,6 +105,7 @@ over the whole station for older plugins, unsupported and marked on the Plugins 
 | Heard log | `app/services/heard.py` |
 | What plugins can call | `app/plugins/base.py`, `_queries.py`, `_store.py`, `_helpers.py`, `_types.py` |
 | Settings page | `#cfg-form` in `index.html`, `cfgFields` in `app.js` |
+| Stations page | the `// stations page` section of `app.js` (`stpSelect`, `renderStp*`, `stMap`); `GET /api/stations/{name}/overview` and `/messages` in `routes.py`. Its facts and charts share `stationRows()` and `stationChartsHtml()` with the map's station panel |
 
 ## Recipes
 
@@ -156,6 +157,9 @@ environment for anything you leave out, so pass every field your test depends on
    A new router module must be included in `create_app()` before the static mount at `/`, or the
    static files hide it. FastAPI tries routes in the order they are declared: a fixed path such as
    `/stations/satellites` must come above `/stations/{name}`, or that route takes it and answers 404.
+   The station routes take `{name:path}` because object and item names may contain `/`, so the
+   plain `/stations/{name:path}` is added last (`router.add_api_route` after the telemetry route);
+   put a new `/stations/{name:path}/...` route above it.
 2. Take dependencies through the aliases `SessionDep`, `StationDep`, `TilesDep`, `PluginsDep`. Bound
    every query option: `Annotated[int, Query(ge=1, le=500)]`.
 3. Reads can query the session directly and return a `schemas.*Out` model via `response_model`.
@@ -297,6 +301,10 @@ Tests: copy `test_alerts_watch_range_emergency`.
 3. In `app.js`, copy the Links block: restore the toggle from `localStorage`, save it on change, and
    fetch only while the map is shown. Follow the Sources filter with `sourcesParam()` if it should.
 4. Remember the choice per browser in `localStorage`; don't add it to `StationConfig`.
+5. The Stations page draws its track on a second `MapView` (`stMap`, made with
+   `wheelNeedsKey: true` so the wheel scrolls the page and Ctrl or ⌘ zooms). It copies the main
+   map's basemap and dark setting in `loadStpTrack`; copy a new display option there too if it
+   applies.
 
 ### Change the plugin API
 

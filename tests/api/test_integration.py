@@ -620,6 +620,71 @@ async def test_stats_endpoint(env: tuple[httpx.AsyncClient, TncStub, AprsStation
     assert (await client.get("/api/stats?hours=0")).status_code == 422
 
 
+async def test_station_page_overview_and_messages(
+    env: tuple[httpx.AsyncClient, TncStub, AprsStation],
+) -> None:
+    client, stub, station = env
+    await stub.send("W1AW-9", "=4903.50N/07201.75W>Mobile")
+    await stub.send("W1AW", "=4903.60N/07201.70W-Home")
+    await stub.send("W1AWX", "=4903.70N/07201.60W-Not the same call")
+    await stub.send("W1AW", ";FIELD_1  *092345z4903.50N/07201.75W-Field day")
+    await stub.send("W1AW", f":{station.mycall:<9}:hello there{{01")
+    assert (await stub.next_tx()).type == "ack"
+    await stub.send("N0TEST-7", ":W1AW-9   :overheard to the mobile")
+    await stub.send("N0TEST-7", ":w1aw-9   :lower case")  # stored as sent, matched ignoring case
+    await stub.send("W1AW", ":BLN1     :Net tonight")
+    await stub.send("W1AW", ";EOC/RED  *092345z4903.40N/07201.80W-Slash in the name")
+
+    async def heard() -> bool:
+        r = await client.get("/api/stations/W1AW/messages")
+        return (
+            r.status_code == 200
+            and len(r.json()) >= 1
+            and (await client.get("/api/stations/FIELD_1")).status_code == 200
+        )
+
+    await eventually(heard)
+    msgs = (await client.get("/api/stations/W1AW/messages")).json()
+    assert [m["text"] for m in msgs] == ["hello there"] and msgs[0]["direction"] == "in"
+
+    async def overheard() -> bool:
+        r = await client.get("/api/stations/W1AW-9/messages")
+        return len(r.json()) == 2 and (await client.get("/api/stations/EOC%2FRED")).status_code == 200
+
+    await eventually(overheard)
+    texts = [m["text"] for m in (await client.get("/api/stations/W1AW-9/messages")).json()]
+    assert texts == ["lower case", "overheard to the mobile"]  # newest first
+
+    d = (await client.get("/api/stations/W1AW-9/overview")).json()
+    assert d["sender"] == "W1AW-9" and d["kept_days"]["packets"] == station.settings.packet_retention_days
+    assert [o["name"] for o in d["other_ssids"]] == ["W1AW"]  # not W1AWX, not itself
+    assert d["objects"] == [] and d["alerts"] == [] and d["bulletins"] == []
+    assert d["packets"]["received"] == 1 and d["packets"]["by_via"][0]["via"] == "tnc1"
+
+    d = (await client.get("/api/stations/W1AW/overview")).json()
+    assert sorted(o["name"] for o in d["objects"]) == ["EOC/RED", "FIELD_1"]
+    assert [o["name"] for o in d["other_ssids"]] == ["W1AW-9"]
+    assert [b["text"] for b in d["bulletins"]] == ["Net tonight"]
+    assert d["packets"]["received"] == 5 and d["packets"]["first"].endswith("+00:00")
+
+    # An object's overview is about whoever sent it: the sender's SSIDs (the sender too).
+    d = (await client.get("/api/stations/FIELD_1/overview")).json()
+    assert d["sender"] == "W1AW" and [o["name"] for o in d["objects"]] == ["EOC/RED"]  # not itself
+    assert sorted(o["name"] for o in d["other_ssids"]) == ["W1AW", "W1AW-9"]
+    # ...and so are its messages.
+    assert [m["text"] for m in (await client.get("/api/stations/FIELD_1/messages")).json()] == ["hello there"]
+
+    # A "/" in an object's name reaches every station route.
+    for path in ("", "/overview", "/messages", "/packets", "/track", "/weather", "/telemetry", "/route"):
+        assert (await client.get(f"/api/stations/EOC%2FRED{path}")).status_code == 200, path
+    assert (await client.get("/api/stations/EOC%2FRED")).json()["name"] == "EOC/RED"
+
+    assert (await client.get("/api/stations/NOBODY/overview")).status_code == 404
+    assert (await client.get("/api/stations/NOBODY/messages")).json() == []
+    assert (await client.get("/api/stations/W1AW/messages?limit=0")).status_code == 422
+    assert (await client.get("/api/stations/W1AW/messages?limit=501")).status_code == 422
+
+
 async def test_station_route_for_hover(env: tuple[httpx.AsyncClient, TncStub, AprsStation]) -> None:
     client, stub, _ = env
     cfg = (await client.get("/api/config")).json()

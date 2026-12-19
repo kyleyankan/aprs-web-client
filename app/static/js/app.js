@@ -154,6 +154,7 @@ function setSources(sel) {
   if (sel) localStorage.setItem("sources", JSON.stringify([...sel])); else localStorage.removeItem("sources");
   renderSourceFilter();
   applyFilter(); renderConversations(); renderBulletins(); renderPackets();
+  if (state.view === "stations") { renderStationsList(); stpRefreshSoon(0); }
   if (state.view === "stats") loadStats();
   if ($("#show-links").checked) loadLinks();
 }
@@ -270,6 +271,7 @@ function showView(name) {
     updateBulletinBadge();
   }
   if (name === "packets") renderPackets();
+  if (name === "stations") stpShow();
   if (name === "settings" && !cfgDirty()) loadConfig();
   clearInterval(pluginsTimer);
   if (name === "plugins") { loadPlugins(); pluginsTimer = setInterval(loadPlugins, 15000); }
@@ -592,11 +594,8 @@ function linksHtml(name, list) {
   return rows + (list.length > 12 ? `<div class="small muted">and ${list.length - 12} more</div>` : "");
 }
 
-function renderStationDetail() {
-  const el = $("#station-detail");
-  const st = state.selected && state.stations.get(state.selected);
-  if (!st) { el.hidden = true; return; }
-  el.hidden = false;
+// What the map's station panel and the Stations page both show about a station: [label, html].
+function stationRows(st) {
   const rows = [];
   rows.push(["Type", `${st.kind}${st.kind !== "station" ? ` by ${esc(st.source)}` : ""} · ${esc(symbolName(st.symbol_table, st.symbol_code))}`]);
   if (st.lat != null) rows.push(["Position", `${fmtCoord(st.lat, st.lon)}<br><span class="mono">${maidenhead(st.lat, st.lon)}</span>`]);
@@ -613,12 +612,22 @@ function renderStationDetail() {
   if (myLinks.length) rows.push(["Radio links", linksHtml(st.name, myLinks)]);
   if (st.heard_on && connections().length > 1) rows.push(["Heard on", Object.entries(st.heard_on).map(([id, ts]) => `${esc(connName(id))} (${ago(ts)} ago)`).join(", ")]);
   rows.push(["Heard", `${fmtDateTime(st.last_heard)} (${ago(st.last_heard)} ago) · ${st.packet_count} pkts`]);
+  return rows;
+}
+
+function renderStationDetail() {
+  const el = $("#station-detail");
+  const st = state.selected && state.stations.get(state.selected);
+  if (!st) { el.hidden = true; return; }
+  el.hidden = false;
+  const rows = stationRows(st);
   const msgTarget = st.kind === "station" ? st.name : st.source;
   el.innerHTML = `
     <h3>${symbolHtml(st.symbol_table, st.symbol_code)} ${esc(st.name)}</h3>
     <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
     <div class="actions">
       <button data-act="msg">✉️ Message ${esc(msgTarget)}</button>
+      <button data-act="details" title="Everything kept about ${esc(st.name)}: track, telemetry, messages, packets">📇 Details</button>
       ${st.local ? `<button data-act="edit">Edit object</button>` : ""}
       ${st.kind !== "station" && !st.local ? `<button data-act="copyobj">Copy as my object</button>` : ""}
       ${!st.local ? `<button data-act="hide" title="Hide ${esc(st.name)} from the map and list">Hide</button>` : ""}
@@ -636,6 +645,7 @@ function renderStationDetail() {
     loadStationPackets(st.name);
   }
   el.querySelector("[data-act=msg]").onclick = () => { openConversation(msgTarget); showView("messages"); };
+  el.querySelector("[data-act=details]").onclick = () => { showView("stations"); stpSelect(st.name); };  // stpSelect cancels stpShow's refresh
   el.querySelector("[data-act=close]").onclick = () => { state.selected = null; map.setSelected(null); renderStationList(); };
   const hideBtn = el.querySelector("[data-act=hide]");
   if (hideBtn) hideBtn.onclick = () => { state.selected = null; map.setSelected(null); addHideRule(st.name); };
@@ -720,6 +730,7 @@ function upsertStation(st) {
     map.redraw();
   }
   scheduleStationList();
+  stpOnStation(st);
 }
 
 // --------------------------------------------------------------- messages
@@ -1121,6 +1132,7 @@ function upsertMessage(m) {
     }
   }
   renderConversations();
+  if (state.stp?.selected && [m.source, m.addressee].includes(state.stp.selected)) stpRefreshSoon();
 }
 async function markReadRemote(peer) { try { await api("/api/messages/read", { method: "POST", body: { peer } }); } catch { /* ignore */ } }
 
@@ -1446,6 +1458,11 @@ function removeObject(id, name) {
   state.objects.delete(id); renderObjects();
   const st = state.stations.get(name);
   if (st && st.local) { state.stations.delete(name); map.removeStation(name); scheduleStationList(); }
+  if (state.stp?.all.get(name)?.local) {
+    state.stp.all.delete(name);
+    if (state.stp.selected === name) stpSelect(null);
+    if (state.view === "stations") renderStationsList();
+  }
 }
 
 
@@ -1512,28 +1529,37 @@ function miniLine(points, { unit = "", label = "" }) {
       ${hits}</svg></div>`;
 }
 
-async function loadStationExtra(st) {
-  const name = st.name;
+// Weather and telemetry charts for a station over the last `hours` (at most 168). Throws if a
+// request fails.
+async function stationChartsHtml(st, hours) {
+  const name = st.name, span = hours >= 48 ? `${hours / 24} days` : `${hours} h`;
   let html = "";
-  try {
+  {
     if (st.weather) {
-      const w = await api(`/api/stations/${encodeURIComponent(name)}/weather?hours=24`);
+      const w = await api(`/api/stations/${encodeURIComponent(name)}/weather?hours=${hours}`);
       const series = (key, conv = (v) => v) => w.series.map((r) => ({ t: new Date(r.ts).getTime(), v: r[key] == null ? null : conv(r[key]) }));
       html += `<div class="sec-h">Weather · ${ago(st.weather.ts)} ago</div><div class="wx-grid">${wxCells(w.latest || st.weather)}</div>`
-        + miniLine(series("temp_f", uTemp), { unit: tempUnit(), label: "Temperature, 24 h" })
-        + miniLine(series("wind_mph", uSpeed), { unit: " " + speedUnit(), label: "Wind, 24 h" })
-        + miniLine(series("pressure_mb"), { unit: " mb", label: "Pressure, 24 h" });
+        + miniLine(series("temp_f", uTemp), { unit: tempUnit(), label: `Temperature, ${span}` })
+        + miniLine(series("wind_mph", uSpeed), { unit: " " + speedUnit(), label: `Wind, ${span}` })
+        + miniLine(series("pressure_mb"), { unit: " mb", label: `Pressure, ${span}` });
     }
     if (st.telemetry) {
-      const t = await api(`/api/stations/${encodeURIComponent(name)}/telemetry?hours=24`);
+      const t = await api(`/api/stations/${encodeURIComponent(name)}/telemetry?hours=${hours}`);
       const live = t.channels.filter((c) => c.value != null);
       html += `<div class="sec-h">Telemetry${t.title ? " · " + esc(t.title) : ""} · ${ago(st.telemetry.ts)} ago</div>
         <div class="wx-grid">${live.map((c) => `<div><div class="k">${esc(c.name)}</div><div class="v">${c.value}<small> ${esc(c.unit)}</small></div></div>`).join("")}</div>
         <div class="bit-row">${t.bits.filter((b) => t.defined ? b.name && !/^B\d$/.test(b.name) : true).map((b) => `<span class="pill ${b.on ? "ok" : ""}" title="${esc(b.label || "")}">${esc(b.name)} ${b.on ? "on" : "off"}</span>`).join("")}</div>`
         + (t.defined ? "" : '<div class="small muted">No labels heard yet for this station (raw values shown).</div>')
-        + t.channels.map((c, i) => miniLine(t.series.map((r) => ({ t: new Date(r.ts).getTime(), v: r.values[i] })), { unit: c.unit ? " " + c.unit : "", label: `${c.name}, 24 h` })).join("");
+        + t.channels.map((c, i) => miniLine(t.series.map((r) => ({ t: new Date(r.ts).getTime(), v: r.values[i] })), { unit: c.unit ? " " + c.unit : "", label: `${c.name}, ${span}` })).join("");
     }
-  } catch { return; }
+  }
+  return html;
+}
+
+async function loadStationExtra(st) {
+  const name = st.name;
+  let html;
+  try { html = await stationChartsHtml(st, 24); } catch { return; }
   if (state.stExtra?.name === name) state.stExtra.html = html;
   const wrap = $("#station-extra");
   if (wrap && state.selected === name) wrap.innerHTML = html;
@@ -1560,13 +1586,19 @@ $("#pkt-body").addEventListener("click", (e) => {
 async function openPacket(id, { panel = "#pkt-detail" } = {}) {
   let d;
   try { d = await api(`/api/packets/${id}`); } catch (err) { toast(err.message, true); return; }
-  state.pktSel = id;
-  document.querySelectorAll("#pkt-body tr").forEach((tr) => tr.classList.toggle("sel", Number(tr.dataset.pkt) === id));
+  const own = panel === "#pkt-detail"; // the Packets page's panel; others leave its selection alone
+  if (own) {
+    state.pktSel = id;
+    document.querySelectorAll("#pkt-body tr").forEach((tr) => tr.classList.toggle("sel", Number(tr.dataset.pkt) === id));
+  }
   const el = $(panel);
   el.hidden = false;
   el.innerHTML = packetDetailHtml(d);
   el.querySelector("[data-route]")?.addEventListener("click", () => showRoute(d));
-  el.querySelector("[data-close]")?.addEventListener("click", () => { el.hidden = true; state.pktSel = null; renderPackets(); });
+  el.querySelector("[data-close]")?.addEventListener("click", () => {
+    el.hidden = true;
+    if (own) { state.pktSel = null; renderPackets(); }
+  });
   el.querySelectorAll("[data-station]").forEach((b) => b.addEventListener("click", () => {
     showView("map"); selectStation(b.dataset.station, true);
   }));
@@ -1701,6 +1733,368 @@ $("#station-detail").addEventListener("click", async (e) => {
   const li = e.target.closest("li[data-pkt]");
   if (!li) return;
   try { showRoute(await api(`/api/packets/${li.dataset.pkt}`)); } catch (err) { toast(err.message, true); }
+});
+
+// ---------------------------------------------------------- stations page
+// Every station, object and item the app knows, with one page of details each: what it is,
+// where it has been, its weather and telemetry, its messages, bulletins, alerts and packets.
+const ST_LIST_MAX = 300;
+const ST_RANGES = [6, 24, 168]; // hours; the packet log (and so tracks and charts) keeps 7 days by default
+state.stp = {
+  all: new Map(), loaded: 0, selected: localStorage.getItem("stationsSel") || null, st: null, ov: null,
+  seq: 0, trackHours: 24, chartHours: 24, listTimer: null, refreshTimer: null, fitted: "",
+};
+let stMap = null;
+(() => {
+  const age = localStorage.getItem("stationsAge");
+  $("#st-age").value = age !== null && [...$("#st-age").options].some((o) => o.value === age) ? age : "24";
+})();
+
+const stLink = (name) => `<button type="button" class="link" data-st="${esc(name)}">${esc(name)}</button>`;
+const rangeLabel = (h) => (h >= 48 ? `${h / 24} days` : `${h} h`);
+const rangeButtons = (which, cur) => ST_RANGES.map((h) =>
+  `<button type="button" data-range="${which}" data-h="${h}" class="${h === cur ? "active" : ""}">${rangeLabel(h)}</button>`).join("");
+function kmBetween(a, b) {
+  const rad = Math.PI / 180, p1 = a.lat * rad, p2 = b.lat * rad, dl = (b.lon - a.lon) * rad;
+  const x = Math.sin((p2 - p1) / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2 * 6371.0088 * Math.asin(Math.sqrt(x));
+}
+
+function stpShow() {
+  if (!state.stp.loaded || Date.now() - state.stp.loaded > 60000) loadStationsList();
+  else renderStationsList();
+  if (state.stp.selected && state.stp.st?.name !== state.stp.selected) stpSelect(state.stp.selected, { quiet: true });
+  else if (state.stp.selected) stpRefreshSoon(0);
+  if (stMap) stMap.redraw();
+}
+
+async function loadStationsList() {
+  const h = $("#st-age").value;
+  try {
+    const list = await api(`/api/stations${h ? `?hours=${h}` : ""}`);
+    state.stp.all = new Map(list.map((st) => [st.name, st]));
+    state.stp.loaded = Date.now();
+  } catch (err) { toast(`Stations: ${err.message}`, true); return; }
+  renderStationsList();
+}
+
+// A search: W1AW* or W1AW-? match callsigns; anything else is looked for in the name,
+// sender, comment, status and device.
+function stpMatcher(q) {
+  q = q.trim().toUpperCase();
+  if (!q) return () => true;
+  if (/[*?]/.test(q)) {
+    const re = new RegExp("^" + q.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+    return (st) => re.test(st.name.toUpperCase()) || (st.kind !== "station" && re.test(st.source.toUpperCase()));
+  }
+  return (st) => [st.name, st.source, st.comment, st.status, st.device].some((v) => (v || "").toUpperCase().includes(q));
+}
+function stpKindOk(st, kind) {
+  switch (kind) {
+    case "station": return st.kind === "station";
+    case "object": return st.kind !== "station";
+    case "weather": return !!st.weather;
+    case "telemetry": return !!st.telemetry;
+    case "moving": return (st.speed_knots || 0) > 0;
+    case "mine": return stpMine(st);
+    default: return true;
+  }
+}
+
+// Your station (any SSID of your callsign) or one of your objects.
+function stpMine(st) {
+  const me = (state.status?.mycall || "").split("-")[0];
+  return st.local || (st.kind === "station" && !!me && st.name.split("-")[0] === me);
+}
+
+function renderStationsList() {
+  const match = stpMatcher($("#st-search").value), kind = $("#st-kind").value, sort = $("#st-sort").value;
+  const h = Number($("#st-age").value) || 0, now = Date.now();
+  const where = new Map();
+  const dist = (st) => {
+    if (!where.has(st.name)) where.set(st.name, st.lat == null ? null : fromHere(st.lat, st.lon));
+    return where.get(st.name);
+  };
+  const rows = [...state.stp.all.values()].filter((st) => (st.local || viaMatch(st.heard_on)) && stpKindOk(st, kind)
+    && match(st) && (!h || st.local || now - Date.parse(st.last_heard) <= h * 3600e3));
+  const order = {
+    heard: (a, b) => Date.parse(b.last_heard) - Date.parse(a.last_heard),
+    name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }),
+    pkts: (a, b) => b.packet_count - a.packet_count,
+    dist: (a, b) => {
+      const x = dist(a)?.km ?? Infinity, y = dist(b)?.km ?? Infinity;
+      return x === y ? 0 : x - y;
+    },
+  }[sort] || (() => 0);
+  rows.sort(order);
+  const notes = [rows.length > ST_LIST_MAX
+    ? `${rows.length} found · showing the first ${ST_LIST_MAX}; narrow the search for the rest`
+    : `${rows.length} found`];
+  if (state.stp.all.size >= 5000) notes.push("only the 5000 heard most recently are loaded: choose a shorter time to search the rest");
+  if (sort === "dist" && !state.cfg?.beacon_lat) notes.push("set your location in Settings, My beacon, to sort by distance");
+  $("#st-count").textContent = notes.join(" · ");
+  $("#st-list").innerHTML = rows.slice(0, ST_LIST_MAX).map((st) => {
+    const d = dist(st);
+    const sub = st.kind !== "station" ? `${st.kind} by ${st.source}` : st.comment || st.status || st.device || "";
+    return `<li data-name="${esc(st.name)}" class="${st.name === state.stp.selected ? "sel" : ""}">
+      <span class="sym">${symbolHtml(st.symbol_table, st.symbol_code)}</span>
+      <span class="nm"><span class="name">${esc(st.name)}</span><span class="small muted">${esc(sub)}</span></span>
+      <span class="meta small muted">${ago(st.last_heard)} ago${d ? `<br>${fmtDist(d.km)} ${d.dir}` : ""}</span></li>`;
+  }).join("") || stpNoMatch();
+}
+// Nothing in the list matches: a typed callsign may still be known (older, or past the 5000).
+function stpNoMatch() {
+  const q = $("#st-search").value.trim();
+  return /^[A-Za-z0-9/-]{3,9}$/.test(q)
+    ? `<li class="empty">Nothing in this list matches. <button type="button" class="link" data-open="${esc(q.toUpperCase())}">Look up ${esc(q.toUpperCase())}</button></li>`
+    : '<li class="empty">Nothing matches.</li>';
+}
+$("#st-search").addEventListener("input", () => {
+  clearTimeout(state.stp.listTimer); state.stp.listTimer = null;
+  renderStationsList();
+});
+for (const id of ["#st-kind", "#st-sort"]) $(id).addEventListener("change", renderStationsList);
+$("#st-age").addEventListener("change", () => { localStorage.setItem("stationsAge", $("#st-age").value); loadStationsList(); });
+$("#st-list").addEventListener("click", (e) => {
+  const open = e.target.closest("[data-open]");
+  if (open) { stpSelect(open.dataset.open); return; }
+  const li = e.target.closest("li[data-name]");
+  if (li) stpSelect(li.dataset.name);
+});
+
+async function stpSelect(name, { quiet = false } = {}) {
+  const changed = name !== state.stp.st?.name;
+  state.stp.selected = name;
+  if (name) localStorage.setItem("stationsSel", name); else localStorage.removeItem("stationsSel");
+  document.querySelectorAll("#st-list li[data-name]").forEach((li) => li.classList.toggle("sel", li.dataset.name === name));
+  if (!name) { $("#st-body").hidden = true; $("#st-empty").hidden = false; state.stp.st = null; return; }
+  if (!quiet) { clearTimeout(state.stp.refreshTimer); state.stp.refreshTimer = null; }
+  const seq = ++state.stp.seq, enc = encodeURIComponent(name);
+  let st, ov, msgs, pkts;
+  try {
+    [st, ov, msgs, pkts] = await Promise.all([
+      api(`/api/stations/${enc}`), api(`/api/stations/${enc}/overview`),
+      api(`/api/stations/${enc}/messages?limit=100`), api(`/api/stations/${enc}/packets?limit=50`)]);
+  } catch (err) {
+    if (seq !== state.stp.seq) return;
+    if (!quiet) toast(/not found/.test(err.message) ? `${name} has not been heard, or has been forgotten` : err.message, true);
+    if (state.stp.st?.name !== name) {
+      state.stp.selected = state.stp.st?.name || null;
+      if (state.stp.selected) localStorage.setItem("stationsSel", state.stp.selected); else localStorage.removeItem("stationsSel");
+      renderStationsList();
+    }
+    return;
+  }
+  if (seq !== state.stp.seq) return;
+  state.stp.st = st; state.stp.ov = ov; state.stp.msgs = msgs; state.stp.pkts = pkts;
+  if (state.stp.all.has(st.name)) state.stp.all.set(st.name, st);
+  if (changed) { $("#st-pkt").hidden = true; state.stp.fitted = ""; }
+  $("#st-empty").hidden = true; $("#st-body").hidden = false;
+  renderStpHead(st, ov);
+  renderStpMessages(st, msgs);
+  renderStpBulletins(ov.bulletins);
+  renderStpAlerts(ov.alerts);
+  renderStpPackets(st, ov, pkts);
+  loadStpTrack(st);
+  loadStpCharts(st);
+  if (changed && !quiet) $("#st-detail").scrollIntoView({ block: isPhone() ? "start" : "nearest" });
+}
+
+// Reload the open station soon (a packet or message about it arrived), at most every 10 s.
+function stpRefreshSoon(ms = 10000) {
+  if (!state.stp.selected || state.view !== "stations") return;
+  if (state.stp.refreshTimer && ms) return;
+  clearTimeout(state.stp.refreshTimer);
+  state.stp.refreshTimer = setTimeout(() => {
+    state.stp.refreshTimer = null;
+    if (state.view === "stations" && state.stp.selected) stpSelect(state.stp.selected, { quiet: true });
+  }, ms);
+}
+function stpOnStation(st) {
+  if (!state.stp.loaded) return;
+  state.stp.all.set(st.name, st);
+  if (state.view !== "stations") return;
+  if (!state.stp.listTimer) state.stp.listTimer = setTimeout(() => { state.stp.listTimer = null; renderStationsList(); }, 1000);
+  if (st.name === state.stp.selected) stpRefreshSoon();
+}
+
+function renderStpHead(st, ov) {
+  const rows = stationRows(st);
+  const d = st.lat != null ? fromHere(st.lat, st.lon) : null;
+  if (d) rows.splice(rows.findIndex((r) => r[0] === "Position") + 1, 0, ["From you", `${fmtDist(d.km)} ${d.dir}`]);
+  if (st.kind !== "station") rows.push(["Sent by", stLink(ov.sender)]);
+  rows.push(["First heard", `${fmtDateTime(st.first_heard)} (${ago(st.first_heard)} ago)`]);
+  const p = ov.packets;
+  const rx = p.by_via.filter((r) => r.direction === "rx").map((r) => `${esc(connName(r.via))} ${r.count}`);
+  const tx = p.by_via.filter((r) => r.direction === "tx").reduce((n, r) => n + r.count, 0);
+  const sent = tx ? ` · ${tx} sent by you` : "";
+  rows.push(["In the log", p.received || tx
+    ? `${p.received} packets from ${esc(ov.sender)}${p.first ? ` since ${fmtDateTime(p.first)}` : ""}`
+      + (connections().length > 1 ? `<br><span class="small muted">heard on ${rx.join(", ") || "none"}${sent}</span>` : sent)
+    : `<span class="muted">none in the packet log, which keeps ${ov.kept_days.packets} days</span>`]);
+  if (ov.other_ssids.length) {
+    rows.push([st.kind === "station" ? "Same callsign" : "Sender's callsign",
+      ov.other_ssids.map((o) => `${stLink(o.name)} <span class="small muted">${ago(o.last_heard)} ago</span>`).join(" · ")]);
+  }
+  if (ov.objects.length) {
+    rows.push([st.kind === "station" ? "Objects and items" : "Also sent",
+      ov.objects.slice(0, 40).map((o) => stLink(o.name)).join(" · ")
+        + (ov.objects.length > 40 ? ` <span class="small muted">and ${ov.objects.length - 40} more</span>` : "")]);
+  }
+  const call = st.kind === "station" ? st.name : st.source;
+  const watched = callMatcher(state.cfg?.watch_calls)(st.name) || callMatcher(state.cfg?.watch_calls)(call);
+  const pills = [`<span class="pill">${esc(st.kind)}</span>`];
+  if (stpMine(st)) pills.push('<span class="pill ok">yours</span>');
+  if (!st.alive) pills.push('<span class="pill bad">killed</span>');
+  if (watched) pills.push('<span class="pill warn">watched</span>');
+  if (isBlocked(call)) pills.push('<span class="pill bad">blocked</span>');
+  else if (isMuted(call)) pills.push('<span class="pill">muted</span>');
+  const mine = call === state.status?.mycall;
+  $("#st-head").innerHTML = `
+    <div class="st-title"><h2>${symbolHtml(st.symbol_table, st.symbol_code)} ${esc(st.name)}</h2>${pills.join("")}</div>
+    <div class="actions">
+      ${st.lat != null ? '<button type="button" data-act="map">🗺️ Show on map</button>' : ""}
+      ${!mine ? `<button type="button" data-act="msg">✉️ Message ${esc(call)}</button>` : ""}
+      ${!mine && st.kind === "station" ? `<button type="button" data-act="watch">${watched ? "Stop watching" : "👀 Watch"}</button>` : ""}
+      ${!mine && st.kind === "station" ? `<button type="button" data-act="mute">${isBlocked(call) ? "Unblock" : isMuted(call) ? "Unmute" : "🔕 Mute"}</button>` : ""}
+    </div>
+    <dl class="st-facts">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+}
+
+async function stpToggleWatch(name) {
+  if (!state.cfg) return;
+  const lines = (state.cfg.watch_calls || "").split("\n").filter(Boolean);
+  const has = lines.some((l) => l.toUpperCase() === name.toUpperCase());
+  if (!has && callMatcher(state.cfg.watch_calls)(name)) { toast(`${name} is watched by a wildcard rule: change it in Settings.`); return; }
+  const next = has ? lines.filter((l) => l.toUpperCase() !== name.toUpperCase()) : [...lines, name];
+  try {
+    state.cfg = await api("/api/config", { method: "PUT", body: { ...state.cfg, watch_calls: next.join("\n") } });
+    if (!cfgDirty()) fillCfgForm(state.cfg);
+    cfgChanged();
+    toast(has ? `No longer watching ${name}.` : `Watching ${name}: you get an alert when it is heard.`);
+  } catch (err) { toast(err.message, true); }
+}
+
+async function loadStpTrack(st) {
+  const sec = $("#st-track"), seq = state.stp.seq, h = state.stp.trackHours;
+  $("#st-track-range").innerHTML = rangeButtons("track", h);
+  if (st.lat == null) { sec.hidden = true; return; }
+  sec.hidden = false;
+  let pts = [];
+  try { pts = await api(`/api/stations/${encodeURIComponent(st.name)}/track?hours=${h}`); } catch { /* shown as no track */ }
+  if (seq !== state.stp.seq || h !== state.stp.trackHours) return; // another station or range since
+  if (!stMap) { stMap = new MapView($("#st-map"), { lat: st.lat, lon: st.lon, zoom: 10, wheelNeedsKey: true }); stMap.fmtDist = fmtDist; }
+  const layer = (state.layers || []).find((l) => l.id === map.layer) || null;
+  if (stMap.layer !== (layer ? layer.id : null)) stMap.setLayer(layer);
+  stMap.setDarkTiles(map.darkTiles);
+  const track = pts.map((p) => ({ lat: p.lat, lon: p.lon, ts: p.ts }));
+  stMap.setStations([st]);
+  stMap.setSelected(st.name);
+  stMap.setTracks(new Map(track.length >= 2 ? [[st.name, track]] : []));
+  stMap._resize();
+  const key = `${st.name}|${h}`;
+  if (stMap.width && state.stp.fitted !== key) { // no size while the page is hidden: fit when shown
+    if (track.length < 2) stMap.zoom = 11; // fitTo's one-point case never zooms out
+    stMap.fitTo([...track, st]);
+    state.stp.fitted = key;
+  }
+  let km = 0;
+  for (let i = 1; i < track.length; i++) km += kmBetween(track[i - 1], track[i]);
+  $("#st-track-note").textContent = track.length >= 2
+    ? `${track.length} positions in the last ${rangeLabel(h)} · ${fmtDist(km)} traveled · ${fmtDateTime(track[0].ts)} to ${fmtDateTime(track.at(-1).ts)}`
+    : `No movement in the last ${rangeLabel(h)}; shown where it was last heard.`;
+  $("#st-track-note").textContent += " · Hold Ctrl or ⌘ and scroll to zoom.";
+}
+
+async function loadStpCharts(st) {
+  const el = $("#st-charts"), seq = state.stp.seq;
+  if (!st.weather && !st.telemetry) { el.innerHTML = ""; return; }
+  let html;
+  const h = state.stp.chartHours;
+  try { html = await stationChartsHtml(st, h); } catch { html = '<p class="empty">The charts could not be loaded.</p>'; }
+  if (seq !== state.stp.seq || h !== state.stp.chartHours) return;
+  el.innerHTML = `<div class="st-sec-h"><h3>Charts</h3><span class="seg">${rangeButtons("chart", state.stp.chartHours)}</span></div>${html}`;
+}
+
+function renderStpMessages(st, msgs) {
+  const me = state.status?.mycall;
+  const who = (c) => (c === me ? "you" : stLink(c));
+  const peer = st.kind === "station" ? st.name : st.source;
+  const withMe = msgs.some((m) => m.direction !== "ovh" && m.peer === peer);
+  msgs = msgs.filter((m) => m.direction !== "ovh" || viaMatch(m.via));
+  const kept = state.stp.ov?.kept_days?.overheard;
+  $("#st-msgs").innerHTML = `<div class="st-sec-h"><h3>Messages</h3>
+      ${withMe ? `<button type="button" class="link" data-act="convo">Open your conversation with ${esc(peer)}</button>` : ""}</div>`
+    + (msgs.length ? `<ul class="st-rows">${msgs.map((m) => `<li>
+        <span class="when">${fmtDateTime(m.ts)}</span>
+        <span>${who(m.source)} → ${who(m.addressee)}</span>
+        <span class="txt">${esc(m.text)}</span>
+        ${m.direction === "out" ? `<span class="pill">${esc(m.status)}</span>` : m.direction === "ovh" ? '<span class="small muted">overheard</span>' : ""}
+      </li>`).join("")}</ul>${msgs.length >= 100 ? '<div class="small muted">The newest 100.</div>' : ""}`
+      : `<p class="empty">No messages to or from ${esc(peer)}${kept ? `; overheard ones are kept ${kept} days` : ""}.</p>`);
+}
+
+function renderStpBulletins(list) {
+  list = list.filter((b) => viaMatch(b.via));
+  $("#st-blns").innerHTML = list.length ? `<h3>Bulletins</h3><ul class="st-rows">${list.map((b) => `<li>
+      <span class="when">${fmtDateTime(b.last_heard)}</span>
+      <span class="mono">BLN${esc(b.bln_id)}${esc(b.group || "")}</span>
+      <span class="txt">${esc(b.text)}</span>
+      <span class="small muted">heard ${b.heard_count}×</span></li>`).join("")}</ul>` : "";
+}
+
+function renderStpAlerts(list) {
+  $("#st-alerts").innerHTML = list.length ? `<h3>Alerts</h3><ul class="st-rows">${list.map((a) => `<li>
+      <span class="when">${fmtDateTime(a.ts)}</span>
+      <span>${ALERT_ICON[a.kind] || "🔔"}</span>
+      <span class="txt">${esc(alertText(a))}</span></li>`).join("")}</ul>` : "";
+}
+
+function renderStpPackets(st, ov, list) {
+  list = list.filter((p) => p.direction === "tx" || viaMatch(p.via));
+  const about = st.kind !== "station" ? ` from ${esc(ov.sender)} about ${esc(st.name)}` : "";
+  $("#st-pkts").innerHTML = `<h3>Packets${about} · click one to inspect it</h3>`
+    + (list.length ? `<ul class="st-rows">${list.map((p) => `<li data-pkt="${p.id}">
+        <span class="when">${fmtDateTime(p.ts)}</span>
+        <span>${p.direction === "tx" ? "⬆" : "⬇"} ${esc(p.how)}${connections().length > 1 && p.via ? ` · ${esc(viaLabel(p.via))}` : ""}</span>
+        <span class="txt mono">${esc(p.info)}</span></li>`).join("")}</ul>${list.length >= 50 ? '<div class="small muted">The newest 50.</div>' : ""}`
+      : '<p class="empty">No packets kept.</p>');
+}
+
+// After a save, redraw the head only if the same station is still open.
+function stpRedrawHead(name) {
+  if (state.stp.st?.name === name) renderStpHead(state.stp.st, state.stp.ov);
+}
+
+$("#st-body").addEventListener("click", async (e) => {
+  const st = state.stp.st;
+  const link = e.target.closest("[data-st], .link-row [data-station]");
+  if (link) { stpSelect(link.dataset.st || link.dataset.station); return; }
+  const pkt = e.target.closest("li[data-pkt]");
+  if (pkt) {
+    await openPacket(Number(pkt.dataset.pkt), { panel: "#st-pkt" });
+    if (!$("#st-pkt").hidden) $("#st-pkt").scrollIntoView({ block: "nearest", behavior: "smooth" });
+    return;
+  }
+  const range = e.target.closest("[data-range]");
+  if (range && st) {
+    const h = Number(range.dataset.h);
+    if (range.dataset.range === "track") { state.stp.trackHours = h; loadStpTrack(st); }
+    else { state.stp.chartHours = h; loadStpCharts(st); }
+    return;
+  }
+  const act = e.target.closest("[data-act]")?.dataset.act;
+  if (!act || !st) return;
+  const call = st.kind === "station" ? st.name : st.source;
+  if (act === "map") { showView("map"); selectStation(st.name, true); }
+  else if (act === "msg" || act === "convo") { openConversation(call); showView("messages"); }
+  else if (act === "watch") { await stpToggleWatch(st.name); stpRedrawHead(st.name); }
+  else if (act === "mute") {
+    // A blocked call is muted too (isMuted), so ask before "none" lifts a block.
+    if (isBlocked(call) && !(await askConfirm(`Unblock ${call}? Their messages will be accepted, and acked on the air, again.`, "Unblock", true))) return;
+    await setQuiet(call, isMuted(call) ? "none" : "mute");
+    stpRedrawHead(st.name);
+  }
 });
 
 // ---------------------------------------------------------------- packets
@@ -2612,6 +3006,7 @@ function setUnits(units) {
   if (state.view === "weather") loadWeather();
   if (state.view === "stats") loadStats();
   if (state.view === "offline") loadLayers();
+  if (state.view === "stations") { renderStationsList(); stpRefreshSoon(0); }
 }
 for (const id of ["#wx-units", "#pref-units"]) $(id).addEventListener("change", (e) => setUnits(e.target.value));
 applyUnits();

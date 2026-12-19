@@ -17,6 +17,7 @@
       <button class="tab" data-view="objects" role="tab"><span class="ico">📍</span>Objects</button>
       <!-- On phones these live in the "More" sheet of the bottom bar. -->
       <div class="tabs-more" id="tabs-more">
+        <button class="tab" data-view="stations" role="tab"><span class="ico">📇</span>Stations</button>
         <button class="tab" data-view="packets" role="tab"><span class="ico">📋</span>Packets</button>
         <button class="tab" data-view="weather" role="tab"><span class="ico">🌦️</span>Weather</button>
         <button class="tab" data-view="stats" role="tab"><span class="ico">📊</span>Stats</button>
@@ -284,6 +285,62 @@
           <div class="card grow">
             <h2>My objects</h2>
             <div id="obj-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= STATIONS ================= -->
+    <section class="view" id="view-stations">
+      <div class="page">
+        <div class="cols">
+          <div class="card side-card st-list-card">
+            <h2>Stations</h2>
+            <div class="st-tools">
+              <input type="search" id="st-search" placeholder="Callsign, W1AW*, or words…" aria-label="Find a station">
+              <div class="st-selects">
+                <label>Show <select id="st-kind">
+                  <option value="">Everything</option>
+                  <option value="station">Stations</option>
+                  <option value="object">Objects and items</option>
+                  <option value="weather">Weather stations</option>
+                  <option value="telemetry">With telemetry</option>
+                  <option value="moving">Moving</option>
+                  <option value="mine">Yours</option>
+                </select></label>
+                <label title="Only what was heard within this time is listed. Your own objects always are.">Last heard <select id="st-age">
+                  <option value="1">1 h</option>
+                  <option value="24">24 h</option>
+                  <option value="168">7 days</option>
+                  <option value="">All kept</option>
+                </select></label>
+                <label>Sort <select id="st-sort">
+                  <option value="heard">last heard</option>
+                  <option value="name">name</option>
+                  <option value="dist">distance</option>
+                  <option value="pkts">packets</option>
+                </select></label>
+              </div>
+            </div>
+            <div class="small muted" id="st-count"></div>
+            <ul class="station-list st-list" id="st-list"></ul>
+          </div>
+          <div class="card grow st-detail" id="st-detail">
+            <p class="empty" id="st-empty">Pick a station from the list to see everything the app knows about it.</p>
+            <div id="st-body" hidden>
+              <div id="st-head"></div>
+              <div id="st-track" class="st-sec" hidden>
+                <div class="st-sec-h"><h3>Track</h3><span class="seg" id="st-track-range"></span></div>
+                <div class="st-map-wrap"><canvas id="st-map"></canvas></div>
+                <div class="small muted" id="st-track-note"></div>
+              </div>
+              <div id="st-charts" class="st-sec"></div>
+              <div id="st-msgs" class="st-sec"></div>
+              <div id="st-blns" class="st-sec"></div>
+              <div id="st-alerts" class="st-sec"></div>
+              <div id="st-pkts" class="st-sec"></div>
+              <aside class="pkt-detail st-pkt" id="st-pkt" hidden></aside>
+            </div>
           </div>
         </div>
       </div>

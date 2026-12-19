@@ -18,6 +18,8 @@ Once the containers are built and your map tiles are saved, it works with no int
   and a list of APRS bots (weather, repeaters, SMS, email and more) with fill-in templates.
 - **Bulletins**, announcements and group bulletins: read what's heard, post your own on a schedule.
 - **Objects**: create, move, re-beacon and kill your own, including area objects.
+- **Stations**: a page per station, object or item with its track, weather and telemetry
+  charts, messages, bulletins, alerts and packets.
 - **Packets**: a live log with an aprs.fi-style inspector (decoded fields, device, each hop of the
   path, route on the map).
 - **Weather** and **telemetry** decoding with graphs.

@@ -116,6 +116,8 @@ export class MapView {
     this.maxTileZoom = opts.maxzoom ?? 18;
     this.minZoom = 1;
     this.maxZoom = 19;
+    // A map inside a page that scrolls zooms only with Ctrl or ⌘ held, so the wheel still scrolls.
+    this.wheelNeedsKey = !!opts.wheelNeedsKey;
     this.stations = new Map();
     this.selected = null;
     this.track = [];
@@ -326,6 +328,7 @@ export class MapView {
     c.addEventListener("pointercancel", end);
     c.addEventListener("pointerleave", () => { this._hover(null); this._heardHover(null); });
     c.addEventListener("wheel", (e) => {
+      if (this.wheelNeedsKey && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       const delta = e.deltaMode === 1 ? -e.deltaY / 3 : -e.deltaY / 240;
       this.zoomBy(Math.max(-1, Math.min(1, delta)), e.offsetX, e.offsetY);

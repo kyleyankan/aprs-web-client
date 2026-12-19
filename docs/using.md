@@ -306,6 +306,36 @@ from the one you just sent.
 The **Beacon now** button in Settings, under My beacon, sends what is in the form instead, saved or
 not. [Getting started](getting-started.md#3-your-beacon) covers setting it up.
 
+## Stations
+
+One page for everything the app keeps about one station, object or item. Open it from the
+**Stations** tab, or with **Details** in the station panel on the map.
+
+- **The list** on the left finds stations by callsign (`W1AW*` and `W1AW-?` match every SSID), or
+  by words in the comment, status or device. Narrow it to stations, objects and items, weather
+  stations, ones with telemetry, ones moving, or yours (any SSID of your callsign, and your
+  objects), and choose how far back to look and how to sort. If a callsign you type is not in the
+  list, **Look up** finds it among everything kept.
+- **The details** on the right show what the station is, where it is and how far from you, its
+  path and device, when it was first and last heard, how many of its packets are in the log and on
+  which connection, its other SSIDs, and the objects and items it sends. Click a callsign to open
+  that one.
+- **Track** draws where it has been over 6 hours, 24 hours or 7 days, with the distance traveled.
+  Scroll the page over the map as usual; hold Ctrl (⌘ on a Mac) and scroll to zoom it.
+- **Charts** shows its weather and telemetry over the same choice of times.
+- **Messages** lists every message to or from it that is kept, yours and overheard, with a link to
+  your conversation. **Bulletins** and **Alerts** follow when there are any.
+- **Packets** shows its newest 50. Click one to inspect it.
+- **Watch** adds it to the watched callsigns in Settings, so you get an alert when it is heard.
+  **Mute** quiets it, as in Messages; a blocked station shows **Unblock** instead, which asks
+  first.
+- **Sources** applies to the list and to the overheard messages, bulletins and packets shown.
+
+The page shows what the app still keeps. Packets, and so tracks and charts, go back
+`PACKET_RETENTION_DAYS` (7 days by default); a station not heard for `STATION_RETENTION_DAYS` (30)
+is forgotten, an object after `OBJECT_RETENTION_DAYS` (7), and overheard messages after
+`OVERHEARD_RETENTION_DAYS` (14). See [Configuration](configuration.md).
+
 ## Packets
 
 A live log of everything received and sent. Arrows show the direction: down for received, up for
@@ -392,8 +422,8 @@ confirm, to carry on.
 
 ## On a phone
 
-Open the same address on a phone. The tabs move to the bottom, and **More** holds Packets,
-Weather, Stats, Settings and Offline maps.
+Open the same address on a phone. The tabs move to the bottom, and **More** holds Stations,
+Packets, Weather, Stats, Settings, Plugins and Offline maps.
 
 <p>
 <img src="images/using/phone-map.jpg" alt="The map on a phone, with the tabs along the bottom" width="300">

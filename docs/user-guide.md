@@ -45,7 +45,8 @@ A page that stays open keeps running the version it loaded. After the app is upd
 Everything heard with a position: stations, objects and items.
 
 - **Click a marker** for its details: position and grid square, comment, path, device, weather or
-  telemetry graphs, its recent packets, and buttons to message it or hide it.
+  telemetry graphs, its recent packets, and buttons to message it, hide it, or open **Details**
+  (everything kept about it, on the Stations page).
 - **Hover a marker** to trace the route its last packet took to you.
 - **The list on the left** (a pull-up drawer on a phone) is searchable and has an age filter and
   toggles for stations, objects, killed objects, weather stations, digipeaters and hidden ones.
@@ -229,6 +230,17 @@ Create and manage objects you own: a net location, an event, a hazard.
 - **Area:** choose a shape, its height and width, and a colour to send an area object.
 - **Kill** tells other stations the object is gone (sent three times). **Delete** removes it from
   your list.
+
+## Stations
+
+Everything kept about one station, object or item on one page: what it is, how far it is, its
+track over 6 hours to 7 days, weather and telemetry charts, every message to or from it (yours and
+overheard), its bulletins, alerts and newest packets, its other SSIDs and the objects it sends.
+The list on the left is searchable (`W1AW*` matches every SSID) and filters by kind and age.
+**Sources** applies to the list and to the messages, bulletins and packets shown. It goes back as
+far as the app keeps things: 7 days of packets, tracks and graphs by default.
+**Details** in the map's station panel opens a station here. See
+[Using the app](using.md#stations).
 
 ## Packets
 

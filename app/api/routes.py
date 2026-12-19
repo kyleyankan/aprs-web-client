@@ -337,7 +337,8 @@ async def list_stations(
     return list((await s.execute(q.limit(5000))).scalars())
 
 
-@router.get("/stations/{name}", response_model=schemas.StationOut)
+# Registered after the other /stations/... routes (see the end of the telemetry route): object
+# and item names may contain "/", so these routes take {name:path}, and this one would swallow them.
 async def get_station_detail(name: str, s: SessionDep) -> Station:
     st = (await s.execute(select(Station).where(Station.name == name))).scalar_one_or_none()
     if st is None:
@@ -364,7 +365,7 @@ async def all_tracks(
     return {name: pts for name, pts in tracks.items() if len(pts) >= 2}
 
 
-@router.get("/stations/{name}/track", response_model=list[schemas.TrackPointOut])
+@router.get("/stations/{name:path}/track", response_model=list[schemas.TrackPointOut])
 async def station_track(
     name: str, s: SessionDep, hours: Annotated[float, Query(gt=0)] = 24
 ) -> list[TrackPoint]:
@@ -380,7 +381,7 @@ async def station_track(
     return list((await s.execute(q)).scalars())
 
 
-@router.get("/stations/{name}/packets")
+@router.get("/stations/{name:path}/packets")
 async def station_packets(name: str, s: SessionDep, limit: int = 50) -> list[dict[str, object]]:
     """Recent packets for a station, or for an object/item (from whoever sent it)."""
     rows = await _packets_for(s, name, min(limit, 500))
@@ -411,7 +412,103 @@ async def _packets_for(s: AsyncSession, name: str, limit: int) -> list[Packet]:
     return list((await s.execute(q)).scalars())
 
 
-@router.get("/stations/{name}/route")
+@router.get("/stations/{name:path}/messages", response_model=list[schemas.MessageOut])
+async def station_messages(
+    name: str, s: SessionDep, limit: Annotated[int, Query(ge=1, le=500)] = 100
+) -> list[Message]:
+    """Messages a station sent or was sent, newest first: yours with it, and those overheard
+    between it and others. For an object or item, those of whoever sent it. Callsigns are
+    compared ignoring case, as the station does. Overheard ones are kept for
+    OVERHEARD_RETENTION_DAYS."""
+    st = (await s.execute(select(Station).where(Station.name == name))).scalar_one_or_none()
+    call = (st.source if st is not None and st.kind in ("object", "item") else name).upper()
+    q = (
+        select(Message)
+        .where(or_(func.upper(Message.source) == call, func.upper(Message.addressee) == call))
+        .order_by(Message.id.desc())
+        .limit(limit)
+    )
+    return list((await s.execute(q)).scalars())
+
+
+def _like_prefix(text: str) -> str:
+    """``text`` escaped for a LIKE pattern (with ``escape="\\"``), as a prefix."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+@router.get("/stations/{name:path}/overview")
+async def station_overview(name: str, s: SessionDep, station: StationDep) -> dict[str, object]:
+    """What else is known about a station: the same callsign's other SSIDs, the objects and
+    items it sent, its alerts and bulletins, and its packets in the log by connection. For an
+    object or item, all but the alerts are about whoever sent it (``sender``); the alerts are
+    always about the station, object or item itself. ``kept_days`` says how far back the app
+    keeps each kind of record (0: forever)."""
+    st = (await s.execute(select(Station).where(Station.name == name))).scalar_one_or_none()
+    if st is None:
+        raise HTTPException(404, "station not found")
+    sender = st.name if st.kind == "station" else st.source
+    base = sender.split("-")[0]
+    others = await s.execute(
+        select(Station)
+        .where(
+            Station.kind == "station",
+            or_(Station.name == base, Station.name.like(_like_prefix(base + "-"), escape="\\")),
+            Station.name != st.name,
+        )
+        .order_by(Station.last_heard.desc())
+        .limit(50)
+    )
+    objects = await s.execute(
+        select(Station)
+        .where(Station.source == sender, Station.kind.in_(("object", "item")), Station.name != st.name)
+        .order_by(Station.last_heard.desc())
+        .limit(200)
+    )
+    alerts = await s.execute(
+        select(Alert).where(Alert.station == st.name).order_by(Alert.id.desc()).limit(20)
+    )
+    bulletins = await s.execute(
+        select(Bulletin).where(Bulletin.source == sender).order_by(Bulletin.last_heard.desc()).limit(50)
+    )
+    counts = await s.execute(
+        select(Packet.direction, Packet.via, func.count(), func.min(Packet.ts), func.max(Packet.ts))
+        .where(Packet.source == sender)
+        .group_by(Packet.direction, Packet.via)
+    )
+    by_via: list[dict[str, Any]] = [
+        {"direction": d, "via": via or "", "count": n, "first": lo.isoformat(), "last": hi.isoformat()}
+        for d, via, n, lo, hi in counts.tuples()
+    ]
+    unique = await s.scalar(
+        select(func.count()).where(
+            Packet.source == sender, Packet.direction == "rx", Packet.duplicate.is_(False)
+        )
+    )
+
+    def out(model: type[schemas.ORM], rows: Any) -> list[dict[str, Any]]:
+        return [model.model_validate(r).model_dump(mode="json") for r in rows.scalars()]
+
+    return {
+        "sender": sender,
+        "other_ssids": out(schemas.StationOut, others),
+        "objects": out(schemas.StationOut, objects),
+        "alerts": out(schemas.AlertOut, alerts),
+        "bulletins": out(schemas.BulletinOut, bulletins),
+        "kept_days": {
+            "packets": station.settings.packet_retention_days,
+            "stations": station.settings.station_retention_days,
+            "objects": station.settings.object_retention_days,
+            "overheard": station.settings.overheard_retention_days,
+        },
+        "packets": {
+            "received": unique or 0,
+            "first": min((r["first"] for r in by_via), default=None),
+            "by_via": sorted(by_via, key=lambda r: -int(r["count"])),
+        },
+    }
+
+
+@router.get("/stations/{name:path}/route")
 async def station_route(name: str, s: SessionDep, station: StationDep) -> dict[str, object] | None:
     """Trace of the station's most recent received packet (for hover on the map).
     Falls back to its latest sent packet (e.g. your own) if none was received."""
@@ -594,7 +691,7 @@ async def weather_overview(
     return {"stations": stations, "alerts": alerts}
 
 
-@router.get("/stations/{name}/weather")
+@router.get("/stations/{name:path}/weather")
 async def station_weather(
     name: str, s: SessionDep, hours: Annotated[float, Query(gt=0, le=168)] = 24
 ) -> dict[str, object]:
@@ -611,7 +708,7 @@ async def station_weather(
     return {"latest": st.weather, "series": series}
 
 
-@router.get("/stations/{name}/telemetry")
+@router.get("/stations/{name:path}/telemetry")
 async def station_telemetry(
     name: str, s: SessionDep, hours: Annotated[float, Query(gt=0, le=168)] = 24
 ) -> dict[str, object]:
@@ -674,6 +771,11 @@ async def station_telemetry(
         ],
         "series": series,
     }
+
+
+router.add_api_route(
+    "/stations/{name:path}", get_station_detail, methods=["GET"], response_model=schemas.StationOut
+)
 
 
 # ----------------------------------------------------------------- messages
